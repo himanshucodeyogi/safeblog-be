@@ -306,19 +306,17 @@ exports.sendMessage = async (req, res) => {
 
     // Send instant FCM push notification to recipient device (works even if app is closed!)
     if (recipientId) {
-      User.findById(recipientId)
-        .select('fcmToken username displayName')
-        .then((recUser) => {
-          if (recUser && recUser.fcmToken) {
-            fcmService
-              .sendStealthNotification(recUser.fcmToken, {
-                chatId: chat._id,
-                senderName: req.user.username || 'Safe User',
-              })
-              .catch((err) => console.error('[FCM push error]:', err.message));
-          }
-        })
-        .catch(() => {});
+      try {
+        const recUser = await User.findById(recipientId).select('fcmToken username displayName');
+        if (recUser && recUser.fcmToken) {
+          await fcmService.sendStealthNotification(recUser.fcmToken, {
+            chatId: chat._id,
+            senderName: req.user.username || 'Safe User',
+          });
+        }
+      } catch (err) {
+        console.error('[FCM push error]:', err.message);
+      }
     }
 
     res.status(201).json({
