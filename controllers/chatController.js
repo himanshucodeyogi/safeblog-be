@@ -545,15 +545,14 @@ exports.pollGhostNotifications = async (req, res) => {
       timestamp: { $gt: sinceDate },
     }).sort({ timestamp: -1 });
 
+    const disguisedPrompt = fcmService.getRandomGhostPrompt();
+
     res.status(200).json({
       success: true,
       hasNewMessages: unreadMessages.length > 0,
       unreadCount: unreadMessages.length,
-      // Disguised prompt to display on phone lock screen (Stealth engine)
-      disguisedNotification: {
-        title: 'Safe Blog Prompt',
-        body: 'Daily Prompt: What are you grateful for today?',
-      },
+      // Disguised dynamic dummy blog prompt (Stealth engine)
+      disguisedNotification: disguisedPrompt,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
