@@ -188,7 +188,7 @@ exports.getMessages = async (req, res) => {
     if (since) {
       messageQuery.timestamp = { $gt: new Date(since) };
       chronological = await Message.find(messageQuery)
-        .populate('replyTo', 'text senderId')
+        .populate('replyTo', 'text senderId imageUrl')
         .sort({ timestamp: 1 })
         .limit(Number(limit));
     } else {
@@ -197,7 +197,7 @@ exports.getMessages = async (req, res) => {
       }
 
       const descMessages = await Message.find(messageQuery)
-        .populate('replyTo', 'text senderId')
+        .populate('replyTo', 'text senderId imageUrl')
         .sort({ timestamp: -1 })
         .limit(Number(limit));
 
@@ -252,10 +252,12 @@ exports.getMessages = async (req, res) => {
 exports.sendMessage = async (req, res) => {
   try {
     const senderId = req.user.userId;
-    const { chatId, text, replyTo } = req.body;
+    const { chatId, text = '', imageUrl, replyTo } = req.body;
 
-    if (!chatId || !text) {
-      return res.status(400).json({ error: 'chatId and text are required' });
+    const trimmedText = typeof text === 'string' ? text.trim() : '';
+
+    if (!chatId || (!trimmedText && !imageUrl)) {
+      return res.status(400).json({ error: 'chatId and either text or imageUrl are required' });
     }
 
     const chat = await PrivateChat.findById(chatId);
@@ -274,13 +276,14 @@ exports.sendMessage = async (req, res) => {
     const message = await Message.create({
       chatId,
       senderId,
-      text,
+      text: trimmedText,
+      imageUrl: imageUrl || null,
       replyTo: mongoose.Types.ObjectId.isValid(replyTo) ? replyTo : null,
       isRead: false,
       timestamp: new Date(),
     });
 
-    const populatedMessage = await message.populate('replyTo', 'text senderId');
+    const populatedMessage = await message.populate('replyTo', 'text senderId imageUrl');
 
     // Update conversation metadata
     const recipientId = chat.participants.find(
@@ -295,9 +298,13 @@ exports.sendMessage = async (req, res) => {
     }
     chat.unreadCounts.set(recipientIdStr, currentUnread + 1);
 
+    const preview = trimmedText
+      ? (imageUrl ? '📷 ' + trimmedText : trimmedText)
+      : (imageUrl ? '📷 Photo' : '');
+
     chat.lastMessage = message._id;
     chat.lastMessageAt = message.timestamp;
-    chat.lastMessagePreview = text.length > 80 ? text.substring(0, 80) + '...' : text;
+    chat.lastMessagePreview = preview.length > 80 ? preview.substring(0, 80) + '...' : preview;
     chat.lastMessageSender = senderId;
     await chat.save();
 

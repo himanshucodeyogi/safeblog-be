@@ -33,7 +33,12 @@ const MessageSchema = new mongoose.Schema(
     // The message text (can store plaintext or AES-256 client-side encrypted ciphertext)
     text: {
       type: String,
-      required: [true, 'Message text is required'],
+      default: '',
+    },
+    // Optional attached image (base64 data URI or image URL)
+    imageUrl: {
+      type: String,
+      default: null,
     },
     // Read status for Telegram-style single check (sent) vs double checks (read)
     isRead: {
@@ -65,6 +70,14 @@ const MessageSchema = new mongoose.Schema(
     toObject: { virtuals: true },
   }
 );
+
+// Ensure at least text or imageUrl is provided
+MessageSchema.pre('validate', function (next) {
+  if (!this.text && !this.imageUrl) {
+    this.invalidate('text', 'Either message text or imageUrl is required');
+  }
+  next();
+});
 
 // Compound indexes for fetching chat history and polling unread messages
 MessageSchema.index({ chatId: 1, timestamp: -1 });

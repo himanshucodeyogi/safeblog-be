@@ -250,6 +250,21 @@ async function runTests() {
   const replyMessage = replyRes.data.message;
   console.log('✓ Reply message sent from User B with quote reference:', replyMessage.text);
 
+  // Send Image message from User A
+  const imgSendRes = await fetchJson('/api/chat/messages', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secretTokenA}` },
+    body: JSON.stringify({
+      chatId,
+      text: 'Check this out!',
+      imageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    }),
+  });
+  if (imgSendRes.status !== 201 || !imgSendRes.data.message.imageUrl) {
+    throw new Error('Failed to send image message');
+  }
+  console.log('✓ Image message sent successfully from User A with caption:', imgSendRes.data.message.text);
+
   // Add emoji reaction (❤️)
   const reactRes = await fetchJson(`/api/chat/messages/${sentMessage._id}/react`, {
     method: 'POST',
