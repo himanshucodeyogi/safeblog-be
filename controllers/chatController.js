@@ -413,10 +413,10 @@ exports.addReaction = async (req, res) => {
 };
 
 /**
- * Server-Sent Events (SSE) Stream Endpoint
+ * Server-Sent Events (SSE) Stream Endpoint (Serverless & Multi-Instance Aware)
  * GET /api/chat/stream
  */
-exports.streamChatSSE = (req, res) => {
+exports.streamChatSSE = async (req, res) => {
   const userId = req.user.userId;
   const { chatId } = req.query;
 
@@ -429,10 +429,79 @@ exports.streamChatSSE = (req, res) => {
     'Access-Control-Allow-Origin': '*',
   });
 
-  // Register client in SSE service
+  // Register client in in-memory SSE service (for same-instance instant delivery)
   const removeClient = sseService.addClient(userId, res, chatId);
 
+  // Cross-instance database sync (Crucial for Vercel Serverless):
+  // Since serverless functions run across separate isolated instances,
+  // we poll MongoDB every 1.5 seconds to bridge instances and guarantee delivery.
+  let lastCheckedTime = new Date();
+  let isChecking = false;
+
+  const dbSyncInterval = setInterval(async () => {
+    if (isChecking) return;
+    isChecking = true;
+
+    try {
+      const now = new Date();
+
+      // 1. Find user's active conversations
+      const queryChats = { participants: userId };
+      if (chatId && mongoose.Types.ObjectId.isValid(chatId)) {
+        queryChats._id = chatId;
+      }
+      const userChats = await PrivateChat.find(queryChats).select('_id');
+      const chatIds = userChats.map((c) => c._id);
+
+      if (chatIds.length > 0) {
+        // 2. Check for new messages from others since lastCheckedTime
+        const newMessages = await Message.find({
+          chatId: { $in: chatIds },
+          senderId: { $ne: userId },
+          createdAt: { $gt: lastCheckedTime },
+        })
+          .populate('replyTo', 'text senderId')
+          .sort({ createdAt: 1 });
+
+        for (const msg of newMessages) {
+          sseService.sendEventToClient(res, 'new_message', msg);
+        }
+
+        // 3. Check for read status changes on messages sent by this user
+        const recentlyReadMessages = await Message.find({
+          chatId: { $in: chatIds },
+          senderId: userId,
+          isRead: true,
+          readAt: { $gt: lastCheckedTime },
+        }).select('_id chatId readAt');
+
+        if (recentlyReadMessages.length > 0) {
+          const chatGroups = {};
+          for (const m of recentlyReadMessages) {
+            const cid = m.chatId.toString();
+            if (!chatGroups[cid]) chatGroups[cid] = [];
+            chatGroups[cid].push(m._id);
+          }
+          for (const [cId, msgIds] of Object.entries(chatGroups)) {
+            sseService.sendEventToClient(res, 'message_read', {
+              chatId: cId,
+              messageIds: msgIds,
+              timestamp: now.toISOString(),
+            });
+          }
+        }
+      }
+
+      lastCheckedTime = now;
+    } catch (err) {
+      // Quietly log and continue
+    } finally {
+      isChecking = false;
+    }
+  }, 1500);
+
   req.on('close', () => {
+    clearInterval(dbSyncInterval);
     removeClient();
     res.end();
   });

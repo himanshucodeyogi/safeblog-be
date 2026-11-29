@@ -3,15 +3,18 @@ const router = express.Router();
 const chatController = require('../controllers/chatController');
 const { authenticateToken, requireMode } = require('../middleware/auth');
 
-// All chat routes strictly require authentication AND SECRET mode
+// All chat routes require authentication
 router.use(authenticateToken);
+
+// Ghost Notification Background Polling (Allows both DECOY and SECRET mode tokens
+// so stealth prompts can trigger even when the user is browsing the decoy blog)
+router.get('/poll', chatController.pollGhostNotifications);
+
+// Secret interface enforcement for private messages and conversation contents
 router.use(requireMode('SECRET'));
 
 // SSE Real-Time Stream (Supports ?token= in query string or Bearer token)
 router.get('/stream', chatController.streamChatSSE);
-
-// Ghost Notification Background Polling
-router.get('/poll', chatController.pollGhostNotifications);
 
 // User Discovery in Secret App
 router.get('/users/search', chatController.searchUsers);
