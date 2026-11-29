@@ -19,6 +19,9 @@ router.get('/users/search', chatController.searchUsers);
 // Conversations
 router.get('/conversations', chatController.getConversations);
 router.post('/conversations', chatController.getOrCreateConversation);
+router.delete('/conversations/:chatId', chatController.deleteConversation);
+router.delete('/conversations/:chatId/messages', chatController.clearChatHistory);
+router.patch('/conversations/:chatId/mute', chatController.toggleMute);
 router.get('/conversations/:chatId/messages', chatController.getMessages);
 
 // Messages

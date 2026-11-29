@@ -464,3 +464,122 @@ exports.pollGhostNotifications = async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 };
+
+/**
+ * Clear Chat History (Telegram 3-Dots Menu)
+ * DELETE /api/chat/conversations/:chatId/messages
+ */
+exports.clearChatHistory = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const userId = req.user.userId;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(200).json({ success: true, message: 'Chat history cleared (Mock)' });
+    }
+
+    const chat = await PrivateChat.findById(chatId);
+    if (!chat) {
+      return res.status(404).json({ error: 'Conversation not found' });
+    }
+
+    if (!chat.participants.some((p) => p.toString() === userId.toString())) {
+      return res.status(403).json({ error: 'Not authorized in this conversation' });
+    }
+
+    // Delete all messages in this conversation
+    const result = await Message.deleteMany({ chatId });
+
+    // Reset preview
+    chat.lastMessage = null;
+    chat.lastMessagePreview = '';
+    chat.lastMessageSender = null;
+    await chat.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Chat history cleared successfully',
+      deletedCount: result.deletedCount,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Delete Entire Conversation (Telegram 3-Dots Menu)
+ * DELETE /api/chat/conversations/:chatId
+ */
+exports.deleteConversation = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const userId = req.user.userId;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(200).json({ success: true, message: 'Conversation deleted (Mock)' });
+    }
+
+    const chat = await PrivateChat.findById(chatId);
+    if (!chat) {
+      return res.status(404).json({ error: 'Conversation not found' });
+    }
+
+    if (!chat.participants.some((p) => p.toString() === userId.toString())) {
+      return res.status(403).json({ error: 'Not authorized' });
+    }
+
+    // Delete all messages and conversation
+    await Message.deleteMany({ chatId });
+    await PrivateChat.findByIdAndDelete(chatId);
+
+    res.status(200).json({
+      success: true,
+      message: 'Conversation deleted successfully',
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Toggle Mute Conversation
+ * PATCH /api/chat/conversations/:chatId/mute
+ */
+exports.toggleMute = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const userId = req.user.userId;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(200).json({ success: true, isMuted: true });
+    }
+
+    const chat = await PrivateChat.findById(chatId);
+    if (!chat) {
+      return res.status(404).json({ error: 'Conversation not found' });
+    }
+
+    const index = chat.mutedBy ? chat.mutedBy.indexOf(userId) : -1;
+    let isMuted = false;
+
+    if (!chat.mutedBy) {
+      chat.mutedBy = [];
+    }
+
+    if (index > -1) {
+      chat.mutedBy.splice(index, 1);
+    } else {
+      chat.mutedBy.push(userId);
+      isMuted = true;
+    }
+
+    await chat.save();
+
+    res.status(200).json({
+      success: true,
+      isMuted,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
