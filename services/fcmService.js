@@ -1,4 +1,5 @@
 const admin = require('firebase-admin');
+const { getMessaging } = require('firebase-admin/messaging');
 const path = require('path');
 const fs = require('fs');
 
@@ -25,9 +26,11 @@ function initFirebase() {
     }
 
     if (serviceAccount) {
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
-      });
+      if (!admin.getApps().length) {
+        admin.initializeApp({
+          credential: admin.cert(serviceAccount),
+        });
+      }
       isInitialized = true;
       console.log('[FCMService] Firebase Admin initialized successfully.');
       return true;
@@ -64,7 +67,7 @@ async function sendStealthNotification(fcmToken, { chatId, senderName } = {}) {
       android: {
         priority: 'high',
         notification: {
-          channelId: 'safeblog_messages',
+          channelId: 'safeblog_messages_v2',
           icon: 'ic_launcher',
           color: '#D4AF37',
           sound: 'default',
@@ -72,7 +75,7 @@ async function sendStealthNotification(fcmToken, { chatId, senderName } = {}) {
       },
     };
 
-    const response = await admin.messaging().send(message);
+    const response = await getMessaging().send(message);
     console.log('[FCMService] Push sent successfully:', response);
     return true;
   } catch (error) {

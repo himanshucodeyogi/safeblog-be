@@ -10,5 +10,7 @@ yarn-error.log*
 *.jpg
 *.jpeg
 *.apk
-firebase-service-account*.json
+*firebase-service-account*.json
+config/firebase-service-account.json
+vercel-env-*.txt
 
