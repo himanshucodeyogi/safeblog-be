@@ -9,4 +9,6 @@ yarn-error.log*
 *.png
 *.jpg
 *.jpeg
+*.apk
+firebase-service-account*.json
 

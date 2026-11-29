@@ -451,3 +451,22 @@ exports.updatePins = async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 };
+
+/**
+ * Register / Update FCM Device Push Token
+ * POST /api/auth/fcm-token
+ */
+exports.updateFcmToken = async (req, res) => {
+  try {
+    const { fcmToken } = req.body;
+    if (!fcmToken) {
+      return res.status(400).json({ error: 'fcmToken is required' });
+    }
+
+    await User.findByIdAndUpdate(req.user.userId, { fcmToken });
+    res.status(200).json({ success: true, message: 'FCM token registered' });
+  } catch (error) {
+    console.error('[AuthController.updateFcmToken] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};

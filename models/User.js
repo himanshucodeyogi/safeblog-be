@@ -79,6 +79,11 @@ const UserSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    fcmToken: {
+      type: String,
+      default: null,
+      index: true,
+    },
   },
   {
     timestamps: true,

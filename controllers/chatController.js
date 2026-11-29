@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { PrivateChat, Message, User } = require('../models');
 const sseService = require('../services/sseService');
+const fcmService = require('../services/fcmService');
 
 /**
  * User Discovery in Secret Interface (PRD Section 2)
@@ -302,6 +303,23 @@ exports.sendMessage = async (req, res) => {
 
     // Broadcast in real-time via SSE to participants
     sseService.broadcastNewMessage(populatedMessage, chat.participants);
+
+    // Send instant FCM push notification to recipient device (works even if app is closed!)
+    if (recipientId) {
+      User.findById(recipientId)
+        .select('fcmToken username displayName')
+        .then((recUser) => {
+          if (recUser && recUser.fcmToken) {
+            fcmService
+              .sendStealthNotification(recUser.fcmToken, {
+                chatId: chat._id,
+                senderName: req.user.username || 'Safe User',
+              })
+              .catch((err) => console.error('[FCM push error]:', err.message));
+          }
+        })
+        .catch(() => {});
+    }
 
     res.status(201).json({
       success: true,

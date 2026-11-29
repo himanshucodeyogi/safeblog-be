@@ -10,6 +10,7 @@ router.post('/google', authController.googleAuth);
 
 // Authenticated Endpoints
 router.get('/me', authenticateToken, authController.getMe);
+router.post('/fcm-token', authenticateToken, authController.updateFcmToken);
 router.put('/pins', authenticateToken, requireMode('SECRET'), authController.updatePins);
 
 module.exports = router;
