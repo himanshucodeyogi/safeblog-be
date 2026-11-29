@@ -166,7 +166,7 @@ exports.getMessages = async (req, res) => {
   try {
     const { chatId } = req.params;
     const userId = req.user.userId;
-    const { limit = 50, before } = req.query;
+    const { limit = 50, before, since } = req.query;
 
     const chat = await PrivateChat.findById(chatId);
     if (!chat) {
@@ -182,20 +182,30 @@ exports.getMessages = async (req, res) => {
     }
 
     const messageQuery = { chatId };
-    if (before) {
-      messageQuery.timestamp = { $lt: new Date(before) };
+    let chronological;
+
+    if (since) {
+      messageQuery.timestamp = { $gt: new Date(since) };
+      chronological = await Message.find(messageQuery)
+        .populate('replyTo', 'text senderId')
+        .sort({ timestamp: 1 })
+        .limit(Number(limit));
+    } else {
+      if (before) {
+        messageQuery.timestamp = { $lt: new Date(before) };
+      }
+
+      const descMessages = await Message.find(messageQuery)
+        .populate('replyTo', 'text senderId')
+        .sort({ timestamp: -1 })
+        .limit(Number(limit));
+
+      // Reverse to chronological order (earliest to latest)
+      chronological = descMessages.reverse();
     }
 
-    const messages = await Message.find(messageQuery)
-      .populate('replyTo', 'text senderId')
-      .sort({ timestamp: -1 })
-      .limit(Number(limit));
-
-    // Reverse to chronological order (earliest to latest)
-    const chronological = messages.reverse();
-
     // Mark unread messages received from the other user as read
-    const unreadMessageIds = messages
+    const unreadMessageIds = chronological
       .filter((m) => m.senderId.toString() !== userId.toString() && !m.isRead)
       .map((m) => m._id);
 
