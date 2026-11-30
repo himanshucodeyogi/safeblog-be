@@ -66,6 +66,20 @@ exports.getConversations = async (req, res) => {
       .populate('lastMessage')
       .sort({ lastMessageAt: -1 });
 
+    const totalArchived = await PrivateChat.countDocuments({
+      participants: userId,
+      archivedBy: userId,
+    });
+
+    // Sort: Pinned chats first, then by last message timestamp
+    chats.sort((a, b) => {
+      const aPinned = a.pinnedBy && a.pinnedBy.some((p) => p.toString() === userId.toString());
+      const bPinned = b.pinnedBy && b.pinnedBy.some((p) => p.toString() === userId.toString());
+      if (aPinned && !bPinned) return -1;
+      if (!aPinned && bPinned) return 1;
+      return new Date(b.lastMessageAt) - new Date(a.lastMessageAt);
+    });
+
     // Format chat list for Telegram-style UI
     const formattedChats = chats.map((chat) => {
       const otherParticipant = chat.participants.find(
@@ -78,6 +92,8 @@ exports.getConversations = async (req, res) => {
           : 0;
 
       const isMuted = chat.mutedBy && chat.mutedBy.includes(userId);
+      const isPinned = chat.pinnedBy && chat.pinnedBy.some((p) => p.toString() === userId.toString());
+      const isArchived = chat.archivedBy && chat.archivedBy.some((p) => p.toString() === userId.toString());
 
       return {
         id: chat._id,
@@ -100,6 +116,9 @@ exports.getConversations = async (req, res) => {
         },
         unreadCount,
         isMuted,
+        isPinned: !!isPinned,
+        isArchived: !!isArchived,
+        selfDestructTimer: chat.selfDestructTimer || 0,
         folder: chat.folder,
         updatedAt: chat.updatedAt,
       };
@@ -108,6 +127,7 @@ exports.getConversations = async (req, res) => {
     res.status(200).json({
       success: true,
       count: formattedChats.length,
+      archivedCount: totalArchived,
       conversations: formattedChats,
     });
   } catch (error) {
@@ -182,6 +202,12 @@ exports.getMessages = async (req, res) => {
       return res.status(403).json({ error: 'Access denied to this conversation' });
     }
 
+    // Auto-purge any expired self-destructing messages
+    await Message.deleteMany({
+      chatId,
+      expiresAt: { $ne: null, $lt: new Date() },
+    });
+
     const messageQuery = { chatId };
     let chronological;
 
@@ -234,10 +260,17 @@ exports.getMessages = async (req, res) => {
       );
     }
 
+    let pinnedMsg = null;
+    if (chat.pinnedMessage) {
+      pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', 'text senderId imageUrl');
+    }
+
     res.status(200).json({
       success: true,
       count: chronological.length,
       messages: chronological,
+      pinnedMessage: pinnedMsg,
+      selfDestructTimer: chat.selfDestructTimer || 0,
     });
   } catch (error) {
     console.error('[ChatController.getMessages] Error:', error);
@@ -252,12 +285,23 @@ exports.getMessages = async (req, res) => {
 exports.sendMessage = async (req, res) => {
   try {
     const senderId = req.user.userId;
-    const { chatId, text = '', imageUrl, replyTo } = req.body;
+    const {
+      chatId,
+      text = '',
+      imageUrl,
+      fileUrl,
+      fileName,
+      fileSize,
+      fileMimeType,
+      replyTo,
+      messageType = 'text',
+      voiceDuration = 0,
+    } = req.body;
 
     const trimmedText = typeof text === 'string' ? text.trim() : '';
 
-    if (!chatId || (!trimmedText && !imageUrl)) {
-      return res.status(400).json({ error: 'chatId and either text or imageUrl are required' });
+    if (!chatId || (!trimmedText && !imageUrl && !fileUrl && messageType !== 'voice')) {
+      return res.status(400).json({ error: 'chatId and either text, imageUrl, fileUrl or voice are required' });
     }
 
     const chat = await PrivateChat.findById(chatId);
@@ -273,14 +317,27 @@ exports.sendMessage = async (req, res) => {
       return res.status(403).json({ error: 'Not authorized in this conversation' });
     }
 
+    // Calculate self-destruct expiry if enabled
+    let expiresAt = null;
+    if (chat.selfDestructTimer && chat.selfDestructTimer > 0) {
+      expiresAt = new Date(Date.now() + chat.selfDestructTimer * 1000);
+    }
+
     const message = await Message.create({
       chatId,
       senderId,
-      text: trimmedText,
+      text: trimmedText || (messageType === 'voice' ? `🎤 Voice message (${voiceDuration || 2}s)` : ''),
       imageUrl: imageUrl || null,
+      fileUrl: fileUrl || null,
+      fileName: fileName || null,
+      fileSize: fileSize != null ? Number(fileSize) : null,
+      fileMimeType: fileMimeType || null,
+      messageType,
+      voiceDuration: Number(voiceDuration) || 0,
       replyTo: mongoose.Types.ObjectId.isValid(replyTo) ? replyTo : null,
       isRead: false,
       timestamp: new Date(),
+      expiresAt,
     });
 
     const populatedMessage = await message.populate('replyTo', 'text senderId imageUrl');
@@ -298,9 +355,15 @@ exports.sendMessage = async (req, res) => {
     }
     chat.unreadCounts.set(recipientIdStr, currentUnread + 1);
 
-    const preview = trimmedText
-      ? (imageUrl ? '📷 ' + trimmedText : trimmedText)
-      : (imageUrl ? '📷 Photo' : '');
+    let preview = trimmedText;
+    if (messageType === 'voice') {
+      preview = '🎤 Voice message';
+    } else if (imageUrl) {
+      preview = trimmedText ? '📷 ' + trimmedText : '📷 Photo';
+    } else if (fileUrl) {
+      const fName = fileName || 'Document';
+      preview = trimmedText ? '📎 ' + trimmedText : '📎 ' + fName;
+    }
 
     chat.lastMessage = message._id;
     chat.lastMessageAt = message.timestamp;
@@ -680,6 +743,179 @@ exports.toggleMute = async (req, res) => {
       success: true,
       isMuted,
     });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Toggle Archive Conversation
+ * PATCH /api/chat/conversations/:chatId/archive
+ */
+exports.toggleArchive = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const userId = req.user.userId;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(200).json({ success: true, isArchived: true });
+    }
+
+    const chat = await PrivateChat.findById(chatId);
+    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+
+    if (!chat.archivedBy) chat.archivedBy = [];
+    const index = chat.archivedBy.findIndex((id) => id.toString() === userId.toString());
+    let isArchived = false;
+
+    if (index > -1) {
+      chat.archivedBy.splice(index, 1);
+    } else {
+      chat.archivedBy.push(userId);
+      isArchived = true;
+    }
+    await chat.save();
+    res.status(200).json({ success: true, isArchived });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Toggle Pin Conversation to Top of Chat List
+ * PATCH /api/chat/conversations/:chatId/pin
+ */
+exports.togglePinChat = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const userId = req.user.userId;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(200).json({ success: true, isPinned: true });
+    }
+
+    const chat = await PrivateChat.findById(chatId);
+    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+
+    if (!chat.pinnedBy) chat.pinnedBy = [];
+    const index = chat.pinnedBy.findIndex((id) => id.toString() === userId.toString());
+    let isPinned = false;
+
+    if (index > -1) {
+      chat.pinnedBy.splice(index, 1);
+    } else {
+      chat.pinnedBy.push(userId);
+      isPinned = true;
+    }
+    await chat.save();
+    res.status(200).json({ success: true, isPinned });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Toggle Pin Message inside Conversation
+ * PATCH /api/chat/conversations/:chatId/pin-message
+ */
+exports.togglePinMessage = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const { messageId } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(200).json({ success: true, pinnedMessage: null });
+    }
+
+    const chat = await PrivateChat.findById(chatId);
+    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+
+    if (chat.pinnedMessage && chat.pinnedMessage.toString() === messageId) {
+      chat.pinnedMessage = null;
+      if (mongoose.Types.ObjectId.isValid(messageId)) {
+        await Message.findByIdAndUpdate(messageId, { isPinned: false });
+      }
+    } else {
+      if (chat.pinnedMessage && mongoose.Types.ObjectId.isValid(chat.pinnedMessage)) {
+        await Message.findByIdAndUpdate(chat.pinnedMessage, { isPinned: false });
+      }
+      chat.pinnedMessage = messageId;
+      if (mongoose.Types.ObjectId.isValid(messageId)) {
+        await Message.findByIdAndUpdate(messageId, { isPinned: true });
+      }
+    }
+    await chat.save();
+
+    let pinnedMsg = null;
+    if (chat.pinnedMessage) {
+      pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', 'text senderId imageUrl');
+    }
+
+    res.status(200).json({ success: true, pinnedMessage: pinnedMsg });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Delete Single Message
+ * DELETE /api/chat/messages/:messageId
+ */
+exports.deleteMessage = async (req, res) => {
+  try {
+    const { messageId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(messageId)) {
+      return res.status(200).json({ success: true, messageId });
+    }
+
+    const msg = await Message.findById(messageId);
+    if (!msg) return res.status(404).json({ error: 'Message not found' });
+
+    const chatId = msg.chatId;
+    await Message.findByIdAndDelete(messageId);
+
+    // Update conversation if needed
+    const lastRemaining = await Message.findOne({ chatId }).sort({ timestamp: -1 });
+    let remainingPreview = lastRemaining?.text || '';
+    if (!remainingPreview && lastRemaining?.imageUrl) {
+      remainingPreview = '📷 Photo';
+    } else if (!remainingPreview && lastRemaining?.fileUrl) {
+      remainingPreview = '📎 ' + (lastRemaining.fileName || 'Document');
+    }
+    await PrivateChat.findByIdAndUpdate(chatId, {
+      lastMessage: lastRemaining?._id || null,
+      lastMessagePreview: remainingPreview,
+      lastMessageAt: lastRemaining?.timestamp || new Date(),
+    });
+
+    res.status(200).json({ success: true, messageId });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Set Self-Destruct Timer for Chat
+ * PATCH /api/chat/conversations/:chatId/timer
+ */
+exports.setSelfDestructTimer = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const { seconds = 0 } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(200).json({ success: true, selfDestructTimer: Number(seconds) });
+    }
+
+    const chat = await PrivateChat.findByIdAndUpdate(
+      chatId,
+      { selfDestructTimer: Number(seconds) },
+      { new: true }
+    );
+    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+
+    res.status(200).json({ success: true, selfDestructTimer: chat.selfDestructTimer });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

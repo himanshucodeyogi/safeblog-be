@@ -40,6 +40,26 @@ const MessageSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    // Optional attached document/file (base64 data URI, any file type)
+    fileUrl: {
+      type: String,
+      default: null,
+    },
+    // Original file name (e.g. "report.pdf") — shown in the chat bubble
+    fileName: {
+      type: String,
+      default: null,
+    },
+    // File size in bytes (raw, before base64 encoding)
+    fileSize: {
+      type: Number,
+      default: null,
+    },
+    // File MIME type (e.g. "application/pdf")
+    fileMimeType: {
+      type: String,
+      default: null,
+    },
     // Read status for Telegram-style single check (sent) vs double checks (read)
     isRead: {
       type: Boolean,
@@ -56,6 +76,33 @@ const MessageSchema = new mongoose.Schema(
       ref: 'Message',
       default: null,
     },
+    // Message type: text, image, voice note, file/document
+    messageType: {
+      type: String,
+      enum: ['text', 'image', 'voice', 'file', 'system'],
+      default: 'text',
+    },
+    // Voice note duration in seconds
+    voiceDuration: {
+      type: Number,
+      default: 0,
+    },
+    // Message pinning support
+    isPinned: {
+      type: Boolean,
+      default: false,
+    },
+    // Starred / Saved message support
+    isStarred: {
+      type: Boolean,
+      default: false,
+    },
+    // Self-destruct expiration timestamp
+    expiresAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
     // Emoji reactions (Matches the heart reaction emoji on chat bubbles in UI screenshots)
     reactions: [MessageReactionSchema],
     timestamp: {
@@ -71,10 +118,10 @@ const MessageSchema = new mongoose.Schema(
   }
 );
 
-// Ensure at least text or imageUrl is provided
+// Ensure at least text, imageUrl or fileUrl is provided
 MessageSchema.pre('validate', function (next) {
-  if (!this.text && !this.imageUrl) {
-    this.invalidate('text', 'Either message text or imageUrl is required');
+  if (!this.text && !this.imageUrl && !this.fileUrl) {
+    this.invalidate('text', 'Either message text, imageUrl or fileUrl is required');
   }
   next();
 });
