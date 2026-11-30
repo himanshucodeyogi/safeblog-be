@@ -63,8 +63,15 @@ exports.getConversations = async (req, res) => {
 
     const chats = await PrivateChat.find(query)
       .populate('participants', 'username displayName avatarUrl lastActiveDate')
-      .populate('lastMessage')
-      .sort({ lastMessageAt: -1 });
+      // Fetch only preview-relevant fields for lastMessage. fileUrl/imageUrl
+      // can hold multi-MB base64 payloads that the chat list never renders —
+      // sending them made the list response huge (slow to load on mobile).
+      .populate(
+        'lastMessage',
+        'text senderId isRead messageType fileName fileSize timestamp'
+      )
+      .sort({ lastMessageAt: -1 })
+      .lean();
 
     const totalArchived = await PrivateChat.countDocuments({
       participants: userId,
@@ -86,12 +93,17 @@ exports.getConversations = async (req, res) => {
         (p) => p._id.toString() !== userId.toString()
       ) || chat.participants[0];
 
-      const unreadCount =
-        chat.unreadCounts && chat.unreadCounts.get
-          ? chat.unreadCounts.get(userId.toString()) || 0
-          : 0;
+      // unreadCounts is a Map field. With .lean() it arrives as a plain
+      // object instead of a Map — support both shapes.
+      const unreadCount = chat.unreadCounts
+        ? (chat.unreadCounts.get
+            ? chat.unreadCounts.get(userId.toString()) || 0
+            : chat.unreadCounts[userId.toString()] || 0)
+        : 0;
 
-      const isMuted = chat.mutedBy && chat.mutedBy.includes(userId);
+      const isMuted =
+        chat.mutedBy &&
+        chat.mutedBy.some((m) => m.toString() === userId.toString());
       const isPinned = chat.pinnedBy && chat.pinnedBy.some((p) => p.toString() === userId.toString());
       const isArchived = chat.archivedBy && chat.archivedBy.some((p) => p.toString() === userId.toString());
 
@@ -216,7 +228,8 @@ exports.getMessages = async (req, res) => {
       chronological = await Message.find(messageQuery)
         .populate('replyTo', 'text senderId imageUrl')
         .sort({ timestamp: 1 })
-        .limit(Number(limit));
+        .limit(Number(limit))
+        .lean();
     } else {
       if (before) {
         messageQuery.timestamp = { $lt: new Date(before) };
@@ -225,7 +238,8 @@ exports.getMessages = async (req, res) => {
       const descMessages = await Message.find(messageQuery)
         .populate('replyTo', 'text senderId imageUrl')
         .sort({ timestamp: -1 })
-        .limit(Number(limit));
+        .limit(Number(limit))
+        .lean();
 
       // Reverse to chronological order (earliest to latest)
       chronological = descMessages.reverse();
@@ -613,7 +627,10 @@ exports.pollGhostNotifications = async (req, res) => {
       senderId: { $ne: userId },
       isRead: false,
       timestamp: { $gt: sinceDate },
-    }).sort({ timestamp: -1 });
+    })
+      .select('_id')
+      .sort({ timestamp: -1 })
+      .lean();
 
     const disguisedPrompt = fcmService.getRandomGhostPrompt();
 
