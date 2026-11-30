@@ -249,7 +249,16 @@ exports.getMessages = async (req, res) => {
     let chronological;
 
     if (since) {
-      messageQuery.timestamp = { $gt: new Date(since) };
+      const sinceDate = new Date(since);
+      // Delta fetch must also redeliver messages whose READ state changed:
+      // 1) brand-new messages (timestamp > since)
+      // 2) our OWN messages still marked unread — they keep coming back
+      //    until the other side reads them, so blue ticks never get stuck
+      //    even when SSE read-receipts are missed.
+      messageQuery.$or = [
+        { timestamp: { $gt: sinceDate } },
+        { senderId: userId, isRead: false },
+      ];
       chronological = await Message.find(messageQuery)
         .populate('replyTo', 'text senderId imageUrl')
         .sort({ timestamp: 1 })
@@ -457,8 +466,14 @@ exports.markAsRead = async (req, res) => {
     }
 
     // Mark unread messages sent by others as read
+    const unreadIds = await Message.find({
+      chatId,
+      senderId: { $ne: userId },
+      isRead: false,
+    }).distinct('_id');
+
     const result = await Message.updateMany(
-      { chatId, senderId: { $ne: userId }, isRead: false },
+      { _id: { $in: unreadIds } },
       { $set: { isRead: true, readAt: new Date() } }
     );
 
@@ -468,11 +483,14 @@ exports.markAsRead = async (req, res) => {
       await chat.save();
     }
 
-    // Broadcast read receipt to update double checkmarks in UI
+    // Broadcast read receipt to update double checkmarks in UI.
+    // messageIds are REQUIRED — clients only flip the ticks for the ids
+    // listed here, otherwise the receipt does nothing.
     sseService.broadcastReadReceipt(
       {
         chatId,
         readBy: userId,
+        messageIds: unreadIds.map((id) => id.toString()),
         readAt: new Date().toISOString(),
       },
       chat.participants
@@ -602,6 +620,24 @@ exports.streamChatSSE = async (req, res) => {
   };
   sseService.on('new_message', onSameInstanceMessage);
 
+  // Same-instance read receipts: flip the sender's blue ticks instantly
+  // instead of waiting for the DB sync poll.
+  const onSameInstanceReadReceipt = (receipt) => {
+    if (!receipt || !receipt.chatId || !receipt.readBy) return;
+    if (receipt.readBy.toString() === userId) return; // our own receipt
+    const cid = receipt.chatId.toString();
+    if (!userChatIds.has(cid)) return;
+    if (chatId && chatId !== cid) return;
+    const ids = Array.isArray(receipt.messageIds) ? receipt.messageIds : [];
+    if (ids.length === 0) return;
+    sseService.sendEventToClient(res, 'message_read', {
+      chatId: cid,
+      messageIds: ids,
+      timestamp: receipt.readAt || new Date().toISOString(),
+    });
+  };
+  sseService.on('message_read', onSameInstanceReadReceipt);
+
   const dbSyncInterval = setInterval(async () => {
     if (isChecking) return;
     isChecking = true;
@@ -667,10 +703,11 @@ exports.streamChatSSE = async (req, res) => {
     }
   }, 1000);
 
-  // Keep the same-instance listener scoped to this connection's lifetime.
+  // Keep the same-instance listeners scoped to this connection's lifetime.
   const cleanup = () => {
     clearInterval(dbSyncInterval);
     sseService.off('new_message', onSameInstanceMessage);
+    sseService.off('message_read', onSameInstanceReadReceipt);
     removeClient();
     res.end();
   };
