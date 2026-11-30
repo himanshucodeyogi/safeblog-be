@@ -518,7 +518,7 @@ exports.addReaction = async (req, res) => {
  */
 exports.streamChatSSE = async (req, res) => {
   const userId = req.user.userId;
-  const { chatId } = req.query;
+  const { chatId, since } = req.query;
 
   // Set SSE Headers
   res.writeHead(200, {
@@ -532,11 +532,50 @@ exports.streamChatSSE = async (req, res) => {
   // Register client in in-memory SSE service (for same-instance instant delivery)
   const removeClient = sseService.addClient(userId, res, chatId);
 
+  // Dedupe guard: messages can reach this client through both the
+  // same-instance listener and the DB sync poll — deliver each id once.
+  const sentIds = new Set();
+  const rememberSent = (id) => {
+    sentIds.add(id);
+    if (sentIds.size > 500) {
+      sentIds.clear();
+    }
+  };
+
   // Cross-instance database sync (Crucial for Vercel Serverless):
   // Since serverless functions run across separate isolated instances,
-  // we poll MongoDB every 1.5 seconds to bridge instances and guarantee delivery.
-  let lastCheckedTime = new Date();
+  // we poll MongoDB every second to bridge instances and guarantee delivery.
+  // `since` lets a reconnecting client tell us its newest message timestamp,
+  // so nothing that arrived while the stream was down gets missed.
+  let lastCheckedTime = since ? new Date(since) : new Date();
   let isChecking = false;
+
+  // Snapshot this user's chat ids once — used to push same-instance
+  // broadcasts instantly (sender and receiver on the same warm lambda).
+  let userChatIds = new Set();
+  try {
+    const userChats = await PrivateChat.find({ participants: userId })
+      .select('_id')
+      .lean();
+    userChatIds = new Set(userChats.map((c) => c._id.toString()));
+  } catch (err) {
+    // Non-fatal: DB sync poll still covers delivery.
+  }
+
+  // Instant push for messages broadcast on THIS instance (no 1s wait).
+  const onSameInstanceMessage = (msg) => {
+    if (!msg || !msg.chatId) return;
+    // Our own outgoing messages already appear via HTTP response
+    if (msg.senderId && msg.senderId.toString() === userId) return;
+    const cid = msg.chatId.toString();
+    if (!userChatIds.has(cid)) return;
+    const mid = msg._id ? msg._id.toString() : null;
+    if (!mid || sentIds.has(mid)) return;
+    if (chatId && chatId !== cid) return;
+    rememberSent(mid);
+    sseService.sendEventToClient(res, 'new_message', msg);
+  };
+  sseService.on('new_message', onSameInstanceMessage);
 
   const dbSyncInterval = setInterval(async () => {
     if (isChecking) return;
@@ -564,6 +603,9 @@ exports.streamChatSSE = async (req, res) => {
           .sort({ createdAt: 1 });
 
         for (const msg of newMessages) {
+          const mid = msg._id.toString();
+          if (sentIds.has(mid)) continue;
+          rememberSent(mid);
           sseService.sendEventToClient(res, 'new_message', msg);
         }
 
@@ -598,13 +640,18 @@ exports.streamChatSSE = async (req, res) => {
     } finally {
       isChecking = false;
     }
-  }, 1500);
+  }, 1000);
 
-  req.on('close', () => {
+  // Keep the same-instance listener scoped to this connection's lifetime.
+  const cleanup = () => {
     clearInterval(dbSyncInterval);
+    sseService.off('new_message', onSameInstanceMessage);
     removeClient();
     res.end();
-  });
+  };
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
 };
 
 /**
