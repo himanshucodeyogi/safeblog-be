@@ -107,6 +107,16 @@ exports.getConversations = async (req, res) => {
       const isPinned = chat.pinnedBy && chat.pinnedBy.some((p) => p.toString() === userId.toString());
       const isArchived = chat.archivedBy && chat.archivedBy.some((p) => p.toString() === userId.toString());
 
+      // Live typing flag (only while TTL unexpired and set by the OTHER user)
+      // so the chat list can show "typing..." cross-instance, without SSE.
+      const otherTypingUntil =
+        chat.typingBy &&
+        chat.typingUntil &&
+        chat.typingUntil > new Date() &&
+        chat.typingBy.toString() !== userId.toString()
+          ? chat.typingUntil
+          : null;
+
       return {
         id: chat._id,
         contact: {
@@ -137,6 +147,8 @@ exports.getConversations = async (req, res) => {
         isMuted,
         isPinned: !!isPinned,
         isArchived: !!isArchived,
+        contactIsTyping: !!otherTypingUntil,
+        contactTypingUntil: otherTypingUntil || null,
         selfDestructTimer: chat.selfDestructTimer || 0,
         folder: chat.folder,
         updatedAt: chat.updatedAt,
