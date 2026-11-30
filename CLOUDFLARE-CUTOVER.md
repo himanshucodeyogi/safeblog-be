@@ -91,6 +91,17 @@ node test/cf_smoke_test.js https://safeblog-be.<your-subdomain>.workers.dev
 - The APK still carries the Vercel URL until rebuilt; reverting
   `api_config.dart` instantly switches back.
 
+## Deployed (live)
+
+- **URL:** https://safeblog-be.wearepartnerha.workers.dev
+- **Account:** wearepartnerha@gmail.com (free plan, DO with SQLite namespace)
+- Verified: `node test/cf_smoke_test.js https://safeblog-be.wearepartnerha.workers.dev`
+  → **18/18 passed on production**
+- Secrets set: `MONGODB_URI`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`
+- FCM uses the built-in service account in `services/firebase-account.js`
+  (no secret needed unless rotating)
+- The APK now points at the Workers URL (`api_config.dart` updated)
+
 ## Cost / limits note
 
 - Durable Objects are available on the free plan with limits; Workers **paid
