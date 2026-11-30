@@ -10,6 +10,9 @@ router.use(authenticateToken);
 // so stealth prompts can trigger even when the user is browsing the decoy blog)
 router.get('/poll', chatController.pollGhostNotifications);
 
+// Presence heartbeat (keeps "Active now" status fresh for contacts)
+router.patch('/presence/heartbeat', chatController.heartbeatPresence);
+
 // Secret interface enforcement for private messages and conversation contents
 router.use(requireMode('SECRET'));
 

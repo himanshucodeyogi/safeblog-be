@@ -119,8 +119,15 @@ exports.getConversations = async (req, res) => {
               .substring(0, 2)
               .toUpperCase()
           ),
+          // Presence: heartbeat endpoint refreshes lastActiveDate every ~30s.
+          // Online = active within the last 90 seconds.
+          lastSeen: otherParticipant?.lastActiveDate || null,
+          isOnline: otherParticipant?.lastActiveDate
+            ? Date.now() - new Date(otherParticipant.lastActiveDate).getTime() < 90000
+            : false,
         },
         lastMessage: {
+          id: chat.lastMessage?._id || null,
           preview: chat.lastMessagePreview || chat.lastMessage?.text || '',
           timestamp: chat.lastMessageAt,
           isOutgoing: chat.lastMessageSender?.toString() === userId.toString(),
@@ -144,6 +151,24 @@ exports.getConversations = async (req, res) => {
     });
   } catch (error) {
     console.error('[ChatController.getConversations] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Presence Heartbeat
+ * PATCH /api/chat/presence/heartbeat
+ * Called by the app every ~30s while it is open; keeps lastActiveDate fresh
+ * so contacts see "Active now" instead of a stale last-seen.
+ */
+exports.heartbeatPresence = async (req, res) => {
+  try {
+    await User.updateOne(
+      { _id: req.user.userId },
+      { $set: { lastActiveDate: new Date() } }
+    );
+    res.status(200).json({ success: true, timestamp: new Date().toISOString() });
+  } catch (error) {
     res.status(500).json({ error: error.message });
   }
 };
