@@ -25,7 +25,7 @@ class_name = "SafeBlogDO"
 
 [[migrations]]
 tag = "v1"
-new_classes = ["SafeBlogDO"]
+new_sqlite_classes = ["SafeBlogDO"]
 
 [observability]
 enabled = true
