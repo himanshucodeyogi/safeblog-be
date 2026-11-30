@@ -1,0 +1,156 @@
+/**
+ * Cloudflare Workers routing layer (Hono).
+ *
+ * This is a 1:1 mirror of the Express route files (routes/*.js) — same paths,
+ * same middleware, same registration order — so behaviour is identical to the
+ * Vercel deployment. Controllers/middleware are the ORIGINAL ones; the
+ * req/res adaptation lives in ./express-compat.js.
+ *
+ * The Express app (api/index.js + routes/) stays untouched and keeps working
+ * on Vercel until the cutover is complete.
+ */
+
+const { Hono } = require('hono');
+const { cors } = require('hono/cors');
+const { handler, middleware } = require('./express-compat');
+
+const authController = require('../controllers/authController');
+const blogController = require('../controllers/blogController');
+const chatController = require('../controllers/chatController');
+const {
+  authenticateToken,
+  optionalAuth,
+  requireMode,
+} = require('../middleware/auth');
+
+const app = new Hono();
+
+// Same CORS policy as the Express cors() config in api/index.js
+app.use(
+  '*',
+  cors({
+    origin: '*',
+    allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowHeaders: [
+      'Content-Type',
+      'Authorization',
+      'Cache-Control',
+      'X-Requested-With',
+    ],
+  })
+);
+
+// ---------------------------------------------------------------- root info
+app.get('/', (c) =>
+  c.json({
+    name: 'Safe Blog API',
+    status: 'online',
+    version: '2.0.0',
+    description: 'Stealth dual-interface journaling & private encrypted chat backend',
+    timestamp: new Date().toISOString(),
+  })
+);
+
+app.get('/api/health', async (c) => {
+  let databaseConnected = false;
+  try {
+    await require('../config/db')();
+    databaseConnected = Boolean(global.mongoose && global.mongoose.conn);
+  } catch (_) {}
+  return c.json({
+    status: 'healthy',
+    databaseConnected,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Direct alias for backward-compatible Phase 1 daily prompt
+app.get('/api/blogs/prompts/today', (c) =>
+  c.json({
+    prompt: "What's one thing you've been keeping to yourself lately?",
+    date: new Date().toISOString().split('T')[0],
+    activeWritersCount: 51,
+  })
+);
+
+// ---------------------------------------------------------------- auth
+const auth = new Hono();
+
+auth.post('/register', handler(authController.register));
+auth.post('/verify-pin', handler(authController.verifyPin));
+auth.post('/google', handler(authController.googleAuth));
+auth.get('/google-debug', handler(authController.googleDebug));
+
+auth.get('/me', middleware(authenticateToken), handler(authController.getMe));
+auth.post('/fcm-token', middleware(authenticateToken), handler(authController.updateFcmToken));
+auth.put(
+  '/pins',
+  middleware(authenticateToken),
+  middleware(requireMode('SECRET')),
+  handler(authController.updatePins)
+);
+
+app.route('/api/auth', auth);
+
+// ---------------------------------------------------------------- blogs
+const blogs = new Hono();
+
+blogs.get('/today', middleware(optionalAuth), handler(blogController.getTodayData));
+blogs.get('/explore', middleware(optionalAuth), handler(blogController.getExploreFeed));
+blogs.get('/profile', middleware(optionalAuth), handler(blogController.getUserProfile));
+blogs.get('/calendar/review', middleware(authenticateToken), handler(blogController.getCalendarData));
+// Specific ID route must come after the specific path routes (Express order)
+blogs.get('/:id', middleware(optionalAuth), handler(blogController.getEntryById));
+
+blogs.use('*', middleware(authenticateToken));
+
+blogs.post('/', handler(blogController.createEntry));
+blogs.put('/:id', handler(blogController.updateEntry));
+blogs.delete('/:id', handler(blogController.deleteEntry));
+blogs.post('/:id/like', handler(blogController.toggleLike));
+blogs.post('/:id/bookmark', handler(blogController.toggleBookmark));
+
+app.route('/api/blogs', blogs);
+
+// ---------------------------------------------------------------- chat
+const chat = new Hono();
+
+// All chat routes require authentication
+chat.use('*', middleware(authenticateToken));
+
+// Before the SECRET-mode wall: decoy-mode allowed endpoints
+chat.get('/poll', handler(chatController.pollGhostNotifications));
+chat.patch('/presence/heartbeat', handler(chatController.heartbeatPresence));
+
+chat.use('*', middleware(requireMode('SECRET')));
+
+chat.get('/users/search', handler(chatController.searchUsers));
+chat.get('/conversations', handler(chatController.getConversations));
+chat.post('/conversations', handler(chatController.getOrCreateConversation));
+chat.post('/conversations/:chatId/typing', handler(chatController.signalTyping));
+chat.delete('/conversations/:chatId', handler(chatController.deleteConversation));
+chat.delete('/conversations/:chatId/messages', handler(chatController.clearChatHistory));
+chat.patch('/conversations/:chatId/mute', handler(chatController.toggleMute));
+chat.patch('/conversations/:chatId/archive', handler(chatController.toggleArchive));
+chat.patch('/conversations/:chatId/pin', handler(chatController.togglePinChat));
+chat.patch('/conversations/:chatId/pin-message', handler(chatController.togglePinMessage));
+chat.patch('/conversations/:chatId/timer', handler(chatController.setSelfDestructTimer));
+chat.get('/conversations/:chatId/messages', handler(chatController.getMessages));
+
+chat.post('/messages', handler(chatController.sendMessage));
+chat.delete('/messages/:messageId', handler(chatController.deleteMessage));
+chat.patch('/messages/read', handler(chatController.markAsRead));
+chat.post('/messages/:messageId/react', handler(chatController.addReaction));
+
+// NOTE: GET /stream is handled natively in worker.js (long-lived SSE).
+app.route('/api/chat', chat);
+
+// ---------------------------------------------------------------- fallbacks
+app.notFound((c) => c.json({ error: 'Endpoint not found', path: c.req.path }, 404));
+
+app.onError((err, c) => {
+  console.error('[SafeBlog Worker Error]', err);
+  return c.json({ error: 'Internal Server Error', message: err.message }, 500);
+});
+
+module.exports = app;

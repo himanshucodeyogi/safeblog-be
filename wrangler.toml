@@ -1,0 +1,45 @@
+name = "safeblog-be"
+main = "api/worker.js"
+compatibility_date = "2026-11-30"
+
+# nodejs_compat_v2: lets mongoose / jsonwebtoken / bcryptjs run on Workers
+# (CJS require() of node builtins, node:net/tls/dns for the MongoDB driver).
+# Note: with compatibility_date >= 2026-08-04 nodejs_compat is on by default,
+# but the explicit flag keeps this config self-documenting and portable.
+compatibility_flags = ["nodejs_compat_v2"]
+
+# mongoose's package.json "browser" field points at dist/browser.umd.js — a
+# stub build with NO MongoDB driver (mongoose.models would be undefined and
+# the app could not boot). Alias it to the real Node entry.
+[alias]
+"mongoose" = "./node_modules/mongoose/index.js"
+
+# ---------------------------------------------------------------------------
+# Durable Object: the whole app runs inside a single "safeblog" DO instance so
+# the MongoDB connection persists across requests. Plain Workers cannot reuse
+# I/O objects across requests (documented), which breaks connection pooling.
+# ---------------------------------------------------------------------------
+[[durable_objects.bindings]]
+name = "SAFEBLOG"
+class_name = "SafeBlogDO"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["SafeBlogDO"]
+
+[observability]
+enabled = true
+
+# ---------------------------------------------------------------------------
+# Secrets (set once per environment, NOT stored here):
+#   npx wrangler secret put MONGODB_URI
+#   npx wrangler secret put JWT_SECRET
+#   npx wrangler secret put GOOGLE_CLIENT_ID
+#   npx wrangler secret put FIREBASE_SERVICE_ACCOUNT     (optional — fcmService
+#                                                          also has a built-in
+#                                                          fallback credential)
+# Local development reads .dev.vars (git-ignored) instead.
+# ---------------------------------------------------------------------------
+
+# Paid plan is recommended: SSE streams hold long-lived connections, which
+# need more than the free plan's CPU budget per invocation.

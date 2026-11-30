@@ -1,0 +1,132 @@
+/**
+ * Express -> Hono compatibility shim.
+ *
+ * The Cloudflare Workers runtime cannot host Express's Node http server, but
+ * every controller in this codebase speaks the small Express surface:
+ *
+ *   handler(req, res)  reading  req.user / req.params / req.query / req.body
+ *                      writing   res.status(n).json(obj)
+ *   middleware(req, res, next)  calling next() or res.status(n).json(obj)
+ *
+ * Routing (paths, params, ordering) is handled natively by Hono in
+ * hono-app.js; this file only adapts the req/res objects so the existing
+ * controllers and middleware run UNCHANGED on Workers.
+ */
+
+function buildReq(c) {
+  const url = new URL(c.req.url);
+
+  // Lower-cased headers, exactly like Node's req.headers
+  const headers = {};
+  c.req.raw.headers.forEach((value, key) => {
+    headers[key.toLowerCase()] = value;
+  });
+
+  const req = {
+    method: c.req.method,
+    headers,
+    query: Object.fromEntries(url.searchParams),
+    params: { ...c.req.param() },
+    body: null,
+    originalUrl: url.pathname + url.search,
+    user: c.get('user') || null,
+  };
+  return req;
+}
+
+async function readJsonBody(c, req) {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method)) {
+    req.body = {};
+    return;
+  }
+  try {
+    req.body = await c.req.json();
+  } catch (_) {
+    req.body = {};
+  }
+}
+
+function buildRes(c, state) {
+  const res = {
+    statusCode: 200,
+    status(code) {
+      res.statusCode = code;
+      return res;
+    },
+    json(obj) {
+      state.finished = true;
+      state.response = c.json(obj, res.statusCode);
+      return res;
+    },
+    send(body) {
+      state.finished = true;
+      if (body === null || body === undefined) {
+        state.response = c.body(null, res.statusCode);
+      } else if (typeof body === 'string') {
+        state.response = c.body(body, res.statusCode);
+      } else {
+        state.response = c.json(body, res.statusCode);
+      }
+      return res;
+    },
+    end() {
+      state.finished = true;
+      return res;
+    },
+    set() {
+      return res;
+    },
+    header() {
+      return res;
+    },
+  };
+  return res;
+}
+
+/**
+ * Wrap an Express-style route handler `(req, res) => {}` as a Hono handler.
+ */
+function handler(expressHandler) {
+  return async (c) => {
+    const state = { response: null, finished: false };
+    const req = buildReq(c);
+    await readJsonBody(c, req);
+    const res = buildRes(c, state);
+
+    await expressHandler(req, res, () => {});
+
+    if (state.response) return state.response;
+    // Every controller in this app responds explicitly; a missing response
+    // is a bug we surface instead of hanging the request.
+    return c.json(
+      { error: 'Handler produced no response', path: req.originalUrl },
+      500
+    );
+  };
+}
+
+/**
+ * Wrap an Express-style middleware `(req, res, next) => {}` as Hono
+ * middleware. `req.user` set by auth middlewares propagates downstream.
+ */
+function middleware(expressMiddleware) {
+  return async (c, next) => {
+    const state = { response: null, finished: false };
+    const req = buildReq(c);
+    await readJsonBody(c, req);
+    const res = buildRes(c, state);
+
+    let nextCalled = false;
+    await expressMiddleware(req, res, () => {
+      nextCalled = true;
+    });
+
+    if (state.response) return state.response; // middleware rejected
+    if (!nextCalled) return c.body(null, 204);
+
+    if (req.user) c.set('user', req.user);
+    await next();
+  };
+}
+
+module.exports = { handler, middleware };

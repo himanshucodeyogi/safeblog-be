@@ -1,9 +1,11 @@
-const admin = require('firebase-admin');
-const { getMessaging } = require('firebase-admin/messaging');
-const path = require('path');
-const fs = require('fs');
+// firebase-admin / node:path / node:fs are NOT imported at module load:
+// they do not run on Cloudflare Workers and a top-level require would break
+// the whole bundle. They are required lazily only on the Node path.
+const { BUILTIN_SERVICE_ACCOUNT_B64, loadServiceAccount } = require('./firebase-account');
 
 let isInitialized = false;
+let admin = null;
+let getMessaging = null;
 
 // Rotating Pool of Realistic Journaling & Blog Prompts (The Stealth Engine)
 // Every incoming message generates a brand-new, unique dummy blog notification
@@ -73,47 +75,46 @@ function getRandomGhostPrompt() {
   return prompt;
 }
 
-// Built-in Service Account for safeblog-39ad9 (Guarantees zero-config instant FCM on Vercel)
-const BUILTIN_SERVICE_ACCOUNT_B64 = Buffer.from(
-  JSON.stringify({
-    type: "service_account",
-    project_id: "safeblog-39ad9",
-    private_key_id: "2f7b0c2cdc222940f8652fb035bdc1fe8fa26a68",
-    private_key: "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC24bUPY5jjE8Kt\nAoilEYHt3Ux1qHRBxVVb0uCP1RpWtDj7MCNE6DFsciyTZFPrSesKwTVdi44g3xYY\nBiIh84L65+ym5GqWXGgYNsPbut7vVw8cOwYG2HY1sKmVh6PH4P6Wym79kfjJGgl+\nyGyB6W/X4upUq0ilTiEGgMwNJJmm5SRtaOEGx4nt4NDPUzw0emiewVvfOsak1jeM\n/9ABmjt4ReVbpRS9lgwxuYoh/jii218RXlR1VcZSIInyZiGKV2huwWJ/9ZQXbsmE\nDTcOc9Up6nOs85miDpRRkT6MUFSigl3lyD2Bk5HyWHQlFGhrKphTMOrIcpFFuvPV\nQTMKk7pJAgMBAAECggEABEEtVIBSrDsSH7LxZDW2D3Ht4hwwfYnjudEmxvHZkll7\nAeJVemLp03C3N26cF9s5C/UBaChjqWwcjXkxuMHQ3Zl2WKOeadpt1DJh+Biu2w6W\nxrywyolP/AvHcOJznaYkW3Rg2fwCt7BStuUJcTRHFSoC8u6mhVdTTrLBty86ITcl\nZL2AMHvz+ta/TbolyxyJ2DSW3ZVBqWxQOMV/4rgyJ87ww5G/7LmAz3BRZoUgLqvC\nbUx8+XDG6UUljs5NFROgZFzdPZlqt6DCoQWCSZ6mTuc9Tum5vlrc5rqMLhEZ2sn+\nVfBzUrXMq5ZC7ReqqK5EbR9M32OBc9wX4gly1OYGAQKBgQDqkKjQkuRY65EB7aBg\nr38/h2/E75BMSMf3Yblo4v38YiLCTZ2pqfhfjJkcW6Ihhpqr5ubBxmLApwg9FpuK\nY7avP3+FpSABooW2FDSvYcDNcTRq0BVFh3lwQU/Fy+6I4eWO+sNxI4IWusOyERab\nRQ6S57vcRMCpvXx1FcDlLGE+YQKBgQDHl/uSFAuiff31Tu3txxSFicHoD8V4OwnV\nMu77SZSZh+e21oittiHzOygfnTDDwFy5QbVQ/QLbrx1sGNIb5pe+5Sr7cp9XZwGM\nB5v54n7hLaY3SoFPgDtEtKv+v7gc0DKAzBqjUMh9jxJD6+4sA12K1tnNBwumCyy9\nhdqafI506QKBgQCdmmjzC1+GJ3Ec/I6fqAs1okiE5/nqZ5SEMRMk2C+TXlTAfOoM\nT3nkqVFO7nq3T/uouNIfLK65hwFQGlqT13+trFqAb3xb3Nk+h8EGfgXPg9qWUg2Y\n0/fSZu+0lNtG+ZEGSpL698K2hvJqOHUaCoJKTo246DETW4++E8mxsen8wQKBgQDC\niDPunVD1r7zM0X/+h1FOEgUG7BA37brYq8rW6lFGDnrd7lzKikCus1KY9Xjo4Vy+\nRve0ltSpTxTrHYnzHZ16thtddcstwbx1QZlZRNMLH5XoP9qmpMGfZkRYh32nv5fp\nhoTT9lFiZwaTYqkBBsquHleriBlnXW7ezU5R0eJ6uQKBgGSTYREH5nX88sp0eHpn\nXiDeFUTtF8J4/KwUqVWVe3si3hDn1wClAWw2Nxne1f121sav7g4bTqokDPR0fttm\nVgMXk1iD1py9BvoggWEqAWrPUdcJK3OIDK6iSGxoB5aaYAOJOBp7WU7hRezaDzgQ\nCrlM5+VlL6AaiLPE62f5Mj4h\n-----END PRIVATE KEY-----\n",
-    client_email: "firebase-adminsdk-fbsvc@safeblog-39ad9.iam.gserviceaccount.com",
-    client_id: "113946603414635282041",
-    auth_uri: "https://accounts.google.com/o/oauth2/auth",
-    token_uri: "https://oauth2.googleapis.com/token",
-    auth_provider_x509_cert_url: "https://www.googleapis.com/oauth2/v1/certs",
-    client_x509_cert_url: "https://www.googleapis.com/robot/v1/metadata/x509/firebase-adminsdk-fbsvc%40safeblog-39ad9.iam.gserviceaccount.com",
-    universe_domain: "googleapis.com"
-  })
-).toString('base64');
+
+
+/** True when running inside the Cloudflare Workers runtime. */
+function isWorkersRuntime() {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.userAgent === 'string' &&
+    navigator.userAgent === 'Cloudflare-Workers'
+  );
+}
 
 function initFirebase() {
   if (isInitialized) return true;
 
-  try {
-    let serviceAccount = null;
+  // Workers: no firebase-admin available — the HTTP path in
+  // sendStealthNotification handles it (and needs no init).
+  if (isWorkersRuntime()) {
+    isInitialized = true;
+    return true;
+  }
 
-    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-      try {
-        serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-      } catch (_) {
-        const decoded = Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT, 'base64').toString('utf8');
-        serviceAccount = JSON.parse(decoded);
-      }
-    } else {
-      const localKeyPath = path.join(__dirname, '../config/firebase-service-account.json');
-      if (fs.existsSync(localKeyPath)) {
-        serviceAccount = require(localKeyPath);
-      } else {
-        const decoded = Buffer.from(BUILTIN_SERVICE_ACCOUNT_B64, 'base64').toString('utf8');
-        serviceAccount = JSON.parse(decoded);
-      }
-    }
+  try {
+    let serviceAccount = loadServiceAccount();
 
     if (serviceAccount) {
+      // Local dev convenience: prefer config/firebase-service-account.json
+      // when present (Node-only environments).
+      if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
+        try {
+          const localKeyPath = require('path').join(__dirname, '../config/firebase-service-account.json');
+          if (require('fs').existsSync(localKeyPath)) {
+            serviceAccount = require(localKeyPath);
+          }
+        } catch (_) {}
+      }
+
+      if (!admin) {
+        admin = require('firebase-admin');
+        getMessaging = require('firebase-admin/messaging').getMessaging;
+      }
       if (!admin.getApps().length) {
         admin.initializeApp({
           credential: admin.cert(serviceAccount),
@@ -140,33 +141,43 @@ async function sendStealthNotification(fcmToken, { chatId, senderName } = {}) {
   if (!fcmToken) return false;
   if (!initFirebase()) return false;
 
-  try {
-    const dummyBlog = getRandomGhostPrompt();
+  const dummyBlog = getRandomGhostPrompt();
 
-    // 100% Incognito payload (Preserves stealth privacy - disguised as a real blog prompt)
-    const message = {
-      token: fcmToken,
+  // 100% Incognito payload (Preserves stealth privacy - disguised as a real blog prompt)
+  const message = {
+    token: fcmToken,
+    notification: {
+      title: dummyBlog.title,
+      body: dummyBlog.body,
+    },
+    data: {
+      type: 'stealth_message',
+      chatId: chatId ? chatId.toString() : '',
+      title: dummyBlog.title,
+      body: dummyBlog.body,
+      timestamp: new Date().toISOString(),
+    },
+    android: {
+      priority: 'high',
       notification: {
-        title: dummyBlog.title,
-        body: dummyBlog.body,
+        channelId: 'safeblog_messages_v2',
+        icon: 'ic_launcher',
+        color: '#D4AF37',
+        sound: 'default',
       },
-      data: {
-        type: 'stealth_message',
-        chatId: chatId ? chatId.toString() : '',
-        title: dummyBlog.title,
-        body: dummyBlog.body,
-        timestamp: new Date().toISOString(),
-      },
-      android: {
-        priority: 'high',
-        notification: {
-          channelId: 'safeblog_messages_v2',
-          icon: 'ic_launcher',
-          color: '#D4AF37',
-          sound: 'default',
-        },
-      },
-    };
+    },
+  };
+
+  try {
+    if (isWorkersRuntime()) {
+      // Cloudflare Workers: FCM v1 REST with a WebCrypto-signed service JWT.
+      const { sendMessage } = require('./fcm-http');
+      let serviceAccount = loadServiceAccount();
+      if (!serviceAccount) return false;
+      const response = await sendMessage(serviceAccount, message);
+      console.log('[FCMService] Push sent (workers-http):', response?.name, 'Disguised title:', dummyBlog.title);
+      return true;
+    }
 
     const response = await getMessaging().send(message);
     console.log('[FCMService] Push sent successfully:', response, 'Disguised title:', dummyBlog.title);

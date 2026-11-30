@@ -1,4 +1,3 @@
-const { OAuth2Client } = require('google-auth-library');
 const { User } = require('../models');
 const { generateToken } = require('../middleware/auth');
 
@@ -11,7 +10,23 @@ if (!GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID.includes('your_google_client_id_here')
   );
 }
 
-const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+// Lazily built so a Workers bundle without google-auth-library support still
+// loads this module — googleAuth then falls back to Google's tokeninfo REST
+// endpoint (same verification, plain fetch).
+let googleClient = null;
+let googleClientTried = false;
+function getGoogleClient() {
+  if (googleClient || googleClientTried) return googleClient;
+  googleClientTried = true;
+  try {
+    const { OAuth2Client } = require('google-auth-library');
+    googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+  } catch (err) {
+    console.warn('[AuthController] google-auth-library unavailable, using tokeninfo fallback:', err.message);
+    googleClient = null;
+  }
+  return googleClient;
+}
 
 /**
  * Fetch with a timeout so Google's endpoints cannot hang a serverless invocation forever.
@@ -107,7 +122,6 @@ exports.register = async (req, res) => {
       blogPinHash,
       safePinHash,
     });
-
     // Default to Decoy mode token on registration
     const token = generateToken({
       userId: user._id,
@@ -243,9 +257,10 @@ exports.googleAuth = async (req, res) => {
     let verificationMethod = null;
 
     // 1. Try googleClient.verifyIdToken if idToken is supplied (primary path)
-    if (idToken) {
+    const client = getGoogleClient();
+    if (idToken && client) {
       try {
-        const ticket = await googleClient.verifyIdToken({
+        const ticket = await client.verifyIdToken({
           idToken,
           audience: GOOGLE_CLIENT_ID,
         });
@@ -439,7 +454,6 @@ exports.googleAuth = async (req, res) => {
       // Auto-generated usernames should never block Google sign-up.
       generatedUsername = `${baseUsername.slice(0, 20)}${Math.floor(1000 + Math.random() * 9000)}`;
     }
-
     const blogPinHash = await User.hashPin(normalizedBlogPin);
     const safePinHash = await User.hashPin(normalizedSafePin);
 

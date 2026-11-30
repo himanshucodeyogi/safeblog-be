@@ -1,0 +1,100 @@
+# Vercel → Cloudflare Workers cutover
+
+## Architecture (important)
+
+The backend runs inside a **Durable Object** (`SafeBlogDO`), not as a plain
+Worker. Why: **Workers cannot reuse I/O objects across requests** — every
+request gets its own I/O context and sockets/DB connections created in it are
+torn down when it ends. A cached mongoose connection therefore cannot work in
+a plain Worker (the driver's pooled sockets + background monitors die with the
+first request and every later query hangs — verified locally).
+
+Cloudflare's documented pattern for MongoDB on Workers: keep the client inside
+a Durable Object, where the connection **persists between requests**
+(~35 ms warm queries vs ~300 ms per-request connections, and no Atlas
+connection churn). So:
+
+```
+Client → Worker (api/worker.js, thin router) → SafeBlogDO (api/app-do.js)
+                                                   ├─ Hono app (same routes/controllers)
+                                                   ├─ native SSE stream (api/sse-handler.js)
+                                                   └─ ONE mongoose connection (isolate-lifetime)
+```
+
+The Worker receives traffic and forwards every request to a single DO instance
+named "safeblog". For this app's scale (stealth chat between two phones) one
+instance is plenty and behaves like a small always-warm Node process.
+
+## What changed (code, done and verified locally)
+
+| Concern | Vercel (before) | Cloudflare (now) |
+|---|---|---|
+| Runtime | Express on Node serverless | Hono inside a Durable Object |
+| Routing | Express (`routes/*.js`) | Hono mirror (`api/hono-app.js`) — same paths, middleware, order; **same controllers** (adapted by `api/express-compat.js`) |
+| SSE `/api/chat/stream` | Node http stream + in-memory EventEmitter + 1s db-sync | Native `ReadableStream` (`api/sse-handler.js`) + 1s db-sync incl. typing-flag poll (timeout-guarded) |
+| FCM push | `firebase-admin` (Node only) | WebCrypto service-JWT + FCM v1 REST (`services/fcm-http.js`); firebase-admin still used when running on Node |
+| Google auth | `google-auth-library` | Same, lazily loaded; auto-falls back to Google tokeninfo REST on Workers |
+| MongoDB | mongoose (pooled) | Same mongoose **inside the DO**; aliased to the Node entry (`browser` field is a driver-less stub) |
+
+The Express app (`api/index.js`) is untouched — Vercel keeps working until
+you retire it.
+
+## Files added
+
+- `wrangler.toml` — Worker + DO config (nodejs_compat_v2, mongoose alias, migration)
+- `api/worker.js` — entry: forwards to the `safeblog` DO
+- `api/app-do.js` — the DO: runs Hono + SSE + mongoose
+- `api/db-global.js` — lazy, isolate-cached mongoose connection
+- `api/hono-app.js` — routes mirrored from `routes/*.js`
+- `api/express-compat.js` — Express req/res → Hono adapter (controllers unchanged)
+- `api/sse-handler.js` — Workers-native SSE stream
+- `services/firebase-account.js` — shared service-account loader
+- `services/fcm-http.js` — FCM v1 REST sender (WebCrypto)
+- `test/cf_smoke_test.js` — full API + SSE smoke test (self-cleaning)
+- `cleanup_testusers.js` — removes leftover test users
+- `deploy-cf-secrets.ps1` — one-shot secret upload + deploy
+
+## Local verification (run 4× — all green)
+
+```
+npx wrangler dev          # boots with .dev.vars secrets + local DO
+node test/cf_smoke_test.js http://127.0.0.1:8787
+```
+
+Result: **18/18 passed, four consecutive runs** — health, MongoDB (connection
+persisting across requests), blog surface, register/PIN, chat
+search/conversations/messages, SECRET-mode wall, typing indicator, and SSE
+(connected + typing + new_message events, clean teardown on client abort).
+
+## Deploy steps
+
+```powershell
+# 1. Log in to Cloudflare (opens browser)
+npx wrangler login
+
+# 2. Upload secrets from .env + deploy (runs the v1 DO migration too)
+.\deploy-cf-secrets.ps1
+
+# 3. Verify production
+node test/cf_smoke_test.js https://safeblog-be.<your-subdomain>.workers.dev
+```
+
+## After a green production smoke test
+
+1. Update `productionUrl` in `mobile/lib/config/api_config.dart`
+2. Rebuild the APK (`flutter build apk --release`)
+3. Once the new APK is on both phones, delete the Vercel project
+   (or leave it as a fallback — it still works)
+
+## Rollback
+
+- The APK still carries the Vercel URL until rebuilt; reverting
+  `api_config.dart` instantly switches back.
+
+## Cost / limits note
+
+- Durable Objects are available on the free plan with limits; Workers **paid
+  ($5/mo)** is recommended for comfortable SSE/DO usage. Free plan DO has
+  daily request + duration limits that this app's polling cadence could hit.
+- All traffic funnels through one DO instance (single region) — fine at this
+  scale; it can be sharded per-chat later if ever needed.
