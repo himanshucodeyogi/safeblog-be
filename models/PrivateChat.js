@@ -50,6 +50,24 @@ const PrivateChatSchema = new mongoose.Schema(
         ref: 'User',
       },
     ],
+    // Pinned chat to top of list by users
+    pinnedBy: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
+    // Pinned message inside conversation
+    pinnedMessage: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Message',
+      default: null,
+    },
+    // Self-destruct timer in seconds (0 = off, 30, 300, 3600, 86400)
+    selfDestructTimer: {
+      type: Number,
+      default: 0,
+    },
     // Chat classification / folder category (Matches Telegram top folder tabs)
     folder: {
       type: String,

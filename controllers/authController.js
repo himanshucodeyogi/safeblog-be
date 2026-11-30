@@ -2,7 +2,47 @@ const { OAuth2Client } = require('google-auth-library');
 const { User } = require('../models');
 const { generateToken } = require('../middleware/auth');
 
-const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+
+if (!GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID.includes('your_google_client_id_here')) {
+  console.warn(
+    '[AuthController] WARNING: GOOGLE_CLIENT_ID is not configured. Real Google ID token verification will fail. '
+    + 'Set GOOGLE_CLIENT_ID in .env (your Google OAuth Web Client ID ending in .apps.googleusercontent.com).'
+  );
+}
+
+const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+
+/**
+ * Fetch with a timeout so Google's endpoints cannot hang a serverless invocation forever.
+ */
+function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: controller.signal })
+    .then((res) => {
+      clearTimeout(timer);
+      return res;
+    })
+    .catch((err) => {
+      clearTimeout(timer);
+      throw err;
+    });
+}
+
+const publicUser = (user) => ({
+  id: user._id,
+  email: user.email,
+  username: user.username,
+  displayName: user.displayName,
+  avatarUrl: user.avatarUrl || '',
+  bio: user.bio || '',
+});
+
+const normalizePin = (pin) => (pin === undefined || pin === null ? '' : String(pin).trim());
+const isValidPin = (pin) => /^\d{4}$/.test(normalizePin(pin));
+const isValidUsername = (username) => /^[a-zA-Z0-9_]{3,30}$/.test(username);
+const isValidEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 
 /**
  * Register a new user with Dual-PIN setup
@@ -18,7 +58,27 @@ exports.register = async (req, res) => {
       });
     }
 
-    if (blogPin === safePin) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const normalizedUsername = username.trim().toLowerCase();
+
+    if (!isValidEmail(normalizedEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
+
+    if (!isValidUsername(normalizedUsername)) {
+      return res.status(400).json({
+        error: 'Username must be 3-30 characters and can only contain letters, numbers, and underscores',
+      });
+    }
+
+    if (!isValidPin(blogPin) || !isValidPin(safePin)) {
+      return res.status(400).json({ error: 'Both PINs must be exactly 4 digits' });
+    }
+
+    const normalizedBlogPin = normalizePin(blogPin);
+    const normalizedSafePin = normalizePin(safePin);
+
+    if (normalizedBlogPin === normalizedSafePin) {
       return res.status(400).json({
         error: 'Blog PIN and Safe PIN must be different for stealth routing to function',
       });
@@ -26,21 +86,21 @@ exports.register = async (req, res) => {
 
     // Check if email or username already exists
     const existing = await User.findOne({
-      $or: [{ email: email.toLowerCase() }, { username: username.toLowerCase() }],
+      $or: [{ email: normalizedEmail }, { username: normalizedUsername }],
     });
 
     if (existing) {
-      const field = existing.email === email.toLowerCase() ? 'Email' : 'Username';
+      const field = existing.email === normalizedEmail ? 'Email' : 'Username';
       return res.status(409).json({ error: `${field} is already registered` });
     }
 
     // Hash both PINs
-    const blogPinHash = await User.hashPin(blogPin);
-    const safePinHash = await User.hashPin(safePin);
+    const blogPinHash = await User.hashPin(normalizedBlogPin);
+    const safePinHash = await User.hashPin(normalizedSafePin);
 
     const user = await User.create({
-      email: email.toLowerCase(),
-      username: username.toLowerCase(),
+      email: normalizedEmail,
+      username: normalizedUsername,
       displayName: displayName || username,
       avatarUrl: avatarUrl || '',
       bio: bio || '',
@@ -61,14 +121,8 @@ exports.register = async (req, res) => {
       message: 'Account created successfully with stealth Dual-PIN setup',
       token,
       mode: 'DECOY',
-      user: {
-        id: user._id,
-        email: user.email,
-        username: user.username,
-        displayName: user.displayName,
-        avatarUrl: user.avatarUrl,
-        bio: user.bio,
-      },
+      requiresPin: false,
+      user: publicUser(user),
     });
   } catch (error) {
     console.error('[AuthController.register] Error:', error);
@@ -95,10 +149,13 @@ exports.verifyPin = async (req, res) => {
       });
     }
 
+    const normalizedIdentifier = String(identifier).trim().toLowerCase();
+    const normalizedPin = String(pin).trim();
+
     let user = await User.findOne({
       $or: [
-        { email: identifier.toLowerCase() },
-        { username: identifier.toLowerCase() },
+        { email: normalizedIdentifier },
+        { username: normalizedIdentifier },
       ],
     }).select('+blogPinHash +safePinHash');
 
@@ -110,7 +167,7 @@ exports.verifyPin = async (req, res) => {
     }
 
     // 1. Check Secret Safe PIN (Routes to Private Chat)
-    const isSafePin = await user.compareSafePin(pin);
+    const isSafePin = await user.compareSafePin(normalizedPin);
     if (isSafePin) {
       const secretToken = generateToken({
         userId: user._id,
@@ -124,19 +181,14 @@ exports.verifyPin = async (req, res) => {
         mode: 'SECRET',
         route: '/secret/chat',
         syncAnimationDurationMs: 1500, // Matches PRD: 1.5s fake "Syncing Entries" animation
+        requiresPin: false,
         token: secretToken,
-        user: {
-          id: user._id,
-          username: user.username,
-          displayName: user.displayName,
-          email: user.email,
-          avatarUrl: user.avatarUrl,
-        },
+        user: publicUser(user),
       });
     }
 
     // 2. Check Decoy Blog PIN (Routes to Decoy Safe Blog)
-    const isBlogPin = await user.compareBlogPin(pin);
+    const isBlogPin = await user.compareBlogPin(normalizedPin);
     if (isBlogPin) {
       const decoyToken = generateToken({
         userId: user._id,
@@ -149,14 +201,9 @@ exports.verifyPin = async (req, res) => {
         success: true,
         mode: 'DECOY',
         route: '/decoy/blog',
+        requiresPin: false,
         token: decoyToken,
-        user: {
-          id: user._id,
-          username: user.username,
-          displayName: user.displayName,
-          email: user.email,
-          avatarUrl: user.avatarUrl,
-        },
+        user: publicUser(user),
       });
     }
 
@@ -172,6 +219,19 @@ exports.verifyPin = async (req, res) => {
 };
 
 /**
+ * Debug endpoint: Check Google OAuth config status
+ * GET /api/auth/google-debug
+ */
+exports.googleDebug = async (req, res) => {
+  res.status(200).json({
+    googleClientIdConfigured: Boolean(GOOGLE_CLIENT_ID && !GOOGLE_CLIENT_ID.includes('your_google_client_id_here')),
+    googleClientId: GOOGLE_CLIENT_ID || null,
+    nodeEnv: process.env.NODE_ENV,
+    message: 'If googleClientIdConfigured is false, set GOOGLE_CLIENT_ID in .env and Vercel Environment Variables.',
+  });
+};
+
+/**
  * Google OAuth 2.0 Verification & Registration
  * POST /api/auth/google
  */
@@ -180,40 +240,57 @@ exports.googleAuth = async (req, res) => {
     const { idToken, accessToken, blogPin, safePin, username, pin } = req.body;
 
     let payload = null;
+    let verificationMethod = null;
 
-    // 1. Try googleClient.verifyIdToken if idToken is supplied
+    // 1. Try googleClient.verifyIdToken if idToken is supplied (primary path)
     if (idToken) {
       try {
         const ticket = await googleClient.verifyIdToken({
           idToken,
-          audience: process.env.GOOGLE_CLIENT_ID,
+          audience: GOOGLE_CLIENT_ID,
         });
         payload = ticket.getPayload();
+        verificationMethod = 'idToken';
       } catch (err) {
-        // Fallback: Verify via Google's tokeninfo API directly (bypasses audience mismatch if client ID is in transition)
+        // Fallback: Verify via Google's tokeninfo API directly (useful during client ID transition / audience mismatch)
         try {
-          const verifyRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${idToken}`);
+          const verifyRes = await fetchWithTimeout(
+            `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+          );
           if (verifyRes.ok) {
-            payload = await verifyRes.json();
+            const tokeninfo = await verifyRes.json();
+            // Only accept tokeninfo if it was issued to/for our client (defense against foreign tokens)
+            if (tokeninfo.audience === GOOGLE_CLIENT_ID || tokeninfo.issued_to === GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_ID) {
+              payload = tokeninfo;
+              verificationMethod = 'tokeninfo';
+            } else {
+              console.warn('[AuthController.googleAuth] tokeninfo audience did not match GOOGLE_CLIENT_ID');
+            }
           }
         } catch (_) {}
+        if (!payload) {
+          console.warn('[AuthController.googleAuth] Google ID token verification failed:', err.message);
+        }
       }
     }
 
     // 2. Try accessToken with Google UserInfo endpoint
     if (!payload && accessToken) {
       try {
-        const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        const userInfoRes = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: { Authorization: `Bearer ${accessToken}` },
         });
         if (userInfoRes.ok) {
           payload = await userInfoRes.json();
+          verificationMethod = 'accessToken';
         }
       } catch (_) {}
     }
 
-    // 3. Fallback to client-provided Google user profile
+    // 3. Fallback to client-provided Google user profile (dev / fallback only)
+    // WARNING: This is insecure. Only use for development or when real token verification is broken.
     if (!payload && (req.body.email || req.body.googleId || req.body.mockGooglePayload)) {
+      console.warn('[AuthController.googleAuth] Using insecure profile-fallback - real Google token verification failed!');
       const mock = req.body.mockGooglePayload || {};
       payload = {
         sub: req.body.googleId || mock.sub || `google_${Date.now()}`,
@@ -221,22 +298,28 @@ exports.googleAuth = async (req, res) => {
         name: req.body.displayName || req.body.name || mock.name || '',
         picture: req.body.photoUrl || req.body.picture || mock.picture || '',
       };
+      verificationMethod = 'profile-fallback';
     }
 
     if (!payload || !payload.email) {
       return res.status(400).json({
         error: 'Valid Google ID token, access token, or Google profile email is required',
+        code: 'GOOGLE_VERIFICATION_FAILED',
+        detail: idToken ? 'Google ID token verification failed. Check GOOGLE_CLIENT_ID and Flutter serverClientId match.' : 'No Google credentials provided',
       });
     }
 
-    const googleId = payload.sub || payload.id;
-    const email = payload.email.toLowerCase();
+    const googleId = payload.sub || payload.id || null;
+    const email = String(payload.email).trim().toLowerCase();
     const name = payload.name || payload.displayName || '';
     const picture = payload.picture || payload.photoUrl || '';
+    const normalizedPin = normalizePin(pin);
 
-    let user = await User.findOne({
-      $or: [{ googleId }, { email }],
-    }).select('+blogPinHash +safePinHash');
+    console.log(`[AuthController.googleAuth] Google identity verified via ${verificationMethod}: ${email}`);
+
+    let user = await User.findOne(
+      googleId ? { $or: [{ googleId }, { email }] } : { email }
+    ).select('+blogPinHash +safePinHash');
 
     // Existing user
     if (user) {
@@ -246,8 +329,8 @@ exports.googleAuth = async (req, res) => {
       }
 
       // If user supplied a PIN to unlock
-      if (pin) {
-        const isSafe = await user.compareSafePin(pin);
+      if (normalizedPin) {
+        const isSafe = await user.compareSafePin(normalizedPin);
         if (isSafe) {
           const secretToken = generateToken({
             userId: user._id,
@@ -259,18 +342,14 @@ exports.googleAuth = async (req, res) => {
             success: true,
             mode: 'SECRET',
             route: '/secret/chat',
+            requiresPin: false,
             token: secretToken,
-            user: {
-              id: user._id,
-              username: user.username,
-              displayName: user.displayName,
-              email: user.email,
-              avatarUrl: user.avatarUrl,
-            },
+            verificationMethod,
+            user: publicUser(user),
           });
         }
 
-        const isBlog = await user.compareBlogPin(pin);
+        const isBlog = await user.compareBlogPin(normalizedPin);
         if (isBlog) {
           const decoyToken = generateToken({
             userId: user._id,
@@ -282,14 +361,10 @@ exports.googleAuth = async (req, res) => {
             success: true,
             mode: 'DECOY',
             route: '/decoy/blog',
+            requiresPin: false,
             token: decoyToken,
-            user: {
-              id: user._id,
-              username: user.username,
-              displayName: user.displayName,
-              email: user.email,
-              avatarUrl: user.avatarUrl,
-            },
+            verificationMethod,
+            user: publicUser(user),
           });
         }
 
@@ -299,27 +374,16 @@ exports.googleAuth = async (req, res) => {
         });
       }
 
-      // Default Decoy token for existing user
-      const decoyToken = generateToken({
-        userId: user._id,
-        mode: 'DECOY',
-        email: user.email,
-        username: user.username,
-      });
-
+      // Google only verifies identity. Do not issue a session token until the
+      // user unlocks the app with one of their two PINs.
       return res.status(200).json({
         success: true,
         userExists: true,
-        message: 'Google authenticated successfully.',
-        token: decoyToken,
-        mode: 'DECOY',
-        user: {
-          id: user._id,
-          email: user.email,
-          username: user.username,
-          displayName: user.displayName,
-          avatarUrl: user.avatarUrl,
-        },
+        requiresPin: true,
+        message: 'Google account verified. Enter your PIN to continue.',
+        googleData: { email, name, picture, googleId },
+        verificationMethod,
+        user: publicUser(user),
       });
     }
 
@@ -329,31 +393,76 @@ exports.googleAuth = async (req, res) => {
         success: true,
         userExists: false,
         requiresPinSetup: true,
+        message: 'Google account verified. Set up your dual PINs to finish.',
         googleData: { email, name, picture, googleId },
+        verificationMethod,
       });
     }
 
-    if (blogPin === safePin) {
+    if (!isValidPin(blogPin) || !isValidPin(safePin)) {
+      return res.status(400).json({
+        error: 'Both PINs must be exactly 4 digits',
+      });
+    }
+
+    const normalizedBlogPin = normalizePin(blogPin);
+    const normalizedSafePin = normalizePin(safePin);
+
+    if (normalizedBlogPin === normalizedSafePin) {
       return res.status(400).json({
         error: 'Blog PIN and Safe PIN must be different',
       });
     }
 
-    const generatedUsername =
-      username || email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') + Math.floor(100 + Math.random() * 900);
+    const providedUsername = typeof username === 'string' ? username.trim().toLowerCase() : '';
 
-    const blogPinHash = await User.hashPin(blogPin);
-    const safePinHash = await User.hashPin(safePin);
+    if (providedUsername && !isValidUsername(providedUsername)) {
+      return res.status(400).json({
+        error: 'Username must be 3-30 characters and can only contain letters, numbers, and underscores',
+      });
+    }
 
-    user = await User.create({
-      googleId,
-      email: email.toLowerCase(),
-      username: generatedUsername.toLowerCase(),
+    const emailBase = email.split('@')[0].replace(/[^a-z0-9_]/g, '').slice(0, 24);
+    const fallbackUsername = emailBase.length >= 3
+      ? emailBase
+      : `${emailBase || 'user'}${Math.floor(100 + Math.random() * 900)}`;
+    const baseUsername = providedUsername || fallbackUsername;
+
+    let generatedUsername = baseUsername;
+    if (await User.exists({ username: generatedUsername })) {
+      if (providedUsername) {
+        return res.status(409).json({
+          error: 'Username is already taken. Please choose another one.',
+        });
+      }
+
+      // Auto-generated usernames should never block Google sign-up.
+      generatedUsername = `${baseUsername.slice(0, 20)}${Math.floor(1000 + Math.random() * 9000)}`;
+    }
+
+    const blogPinHash = await User.hashPin(normalizedBlogPin);
+    const safePinHash = await User.hashPin(normalizedSafePin);
+
+    const userData = {
+      email,
+      username: generatedUsername,
       displayName: name || generatedUsername,
       avatarUrl: picture || '',
       blogPinHash,
       safePinHash,
-    });
+    };
+    if (googleId) userData.googleId = googleId;
+
+    try {
+      user = await User.create(userData);
+    } catch (err) {
+      if (err && err.code === 11000) {
+        return res.status(409).json({
+          error: 'This email or username is already registered. Please sign in instead.',
+        });
+      }
+      throw err;
+    }
 
     const token = generateToken({
       userId: user._id,
@@ -367,13 +476,9 @@ exports.googleAuth = async (req, res) => {
       message: 'User registered with Google OAuth and Dual PINs configured',
       token,
       mode: 'DECOY',
-      user: {
-        id: user._id,
-        email: user.email,
-        username: user.username,
-        displayName: user.displayName,
-        avatarUrl: user.avatarUrl,
-      },
+      requiresPin: false,
+      verificationMethod,
+      user: publicUser(user),
     });
   } catch (error) {
     console.error('[AuthController.googleAuth] Error:', error);

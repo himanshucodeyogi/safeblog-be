@@ -25,10 +25,15 @@ router.post('/conversations', chatController.getOrCreateConversation);
 router.delete('/conversations/:chatId', chatController.deleteConversation);
 router.delete('/conversations/:chatId/messages', chatController.clearChatHistory);
 router.patch('/conversations/:chatId/mute', chatController.toggleMute);
+router.patch('/conversations/:chatId/archive', chatController.toggleArchive);
+router.patch('/conversations/:chatId/pin', chatController.togglePinChat);
+router.patch('/conversations/:chatId/pin-message', chatController.togglePinMessage);
+router.patch('/conversations/:chatId/timer', chatController.setSelfDestructTimer);
 router.get('/conversations/:chatId/messages', chatController.getMessages);
 
 // Messages
 router.post('/messages', chatController.sendMessage);
+router.delete('/messages/:messageId', chatController.deleteMessage);
 router.patch('/messages/read', chatController.markAsRead);
 router.post('/messages/:messageId/react', chatController.addReaction);
 
