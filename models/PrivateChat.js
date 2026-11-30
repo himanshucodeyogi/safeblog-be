@@ -30,6 +30,18 @@ const PrivateChatSchema = new mongoose.Schema(
       ref: 'User',
       default: null,
     },
+    // Live typing indicator (1-on-1 chat, so a single writer is enough).
+    // `typingUntil` acts as a TTL: stale flags expire automatically so a
+    // crashed/backgrounded app never leaves "typing..." stuck on screen.
+    typingBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    typingUntil: {
+      type: Date,
+      default: null,
+    },
     // Unread count tracking per participant: { "userId": 2 }
     unreadCounts: {
       type: Map,

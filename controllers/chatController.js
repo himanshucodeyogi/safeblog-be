@@ -156,6 +156,54 @@ exports.getConversations = async (req, res) => {
 };
 
 /**
+ * Typing Indicator Signal
+ * POST /api/chat/conversations/:chatId/typing
+ * Body: { typing: true|false }
+ * Called (throttled) while the user composes; sets a short TTL flag on the
+ * chat and pushes a real-time SSE event to the other participant so their
+ * app bar shows "typing...". Stops are broadcast when a message is sent.
+ */
+exports.signalTyping = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { chatId } = req.params;
+    const typing = req.body?.typing === true;
+
+    const chat = await PrivateChat.findById(chatId);
+    if (!chat) {
+      return res.status(404).json({ error: 'Conversation not found' });
+    }
+    const isParticipant = chat.participants.some(
+      (p) => p.toString() === userId.toString()
+    );
+    if (!isParticipant) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    const until = typing ? new Date(Date.now() + 5000) : null;
+    chat.typingBy = typing ? userId : null;
+    chat.typingUntil = until;
+    await chat.save();
+
+    // Real-time push (same-instance instant; db-sync + delta poll cover the
+    // cross-instance serverless case).
+    sseService.broadcastTyping(
+      {
+        chatId: chat._id,
+        userId,
+        typing,
+        until,
+      },
+      chat.participants
+    );
+
+    res.status(200).json({ success: true, typing, until });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
  * Presence Heartbeat
  * PATCH /api/chat/presence/heartbeat
  * Called by the app every ~30s while it is open; keeps lastActiveDate fresh
@@ -313,12 +361,23 @@ exports.getMessages = async (req, res) => {
       pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', 'text senderId imageUrl');
     }
 
+    // Live typing flag (cross-instance fallback for the SSE push): only
+    // meaningful while the flag is unexpired and set by the OTHER user.
+    const otherIsTyping =
+      chat.typingBy &&
+      chat.typingUntil &&
+      chat.typingUntil > new Date() &&
+      chat.typingBy.toString() !== userId.toString()
+        ? { userId: chat.typingBy.toString(), until: chat.typingUntil }
+        : null;
+
     res.status(200).json({
       success: true,
       count: chronological.length,
       messages: chronological,
       pinnedMessage: pinnedMsg,
       selfDestructTimer: chat.selfDestructTimer || 0,
+      typingIndicator: otherIsTyping,
     });
   } catch (error) {
     console.error('[ChatController.getMessages] Error:', error);
@@ -417,6 +476,9 @@ exports.sendMessage = async (req, res) => {
     chat.lastMessageAt = message.timestamp;
     chat.lastMessagePreview = preview.length > 80 ? preview.substring(0, 80) + '...' : preview;
     chat.lastMessageSender = senderId;
+    // Sending a message clears any live typing indicator for this sender
+    chat.typingBy = null;
+    chat.typingUntil = null;
     await chat.save();
 
     // Broadcast in real-time via SSE to participants
@@ -638,6 +700,22 @@ exports.streamChatSSE = async (req, res) => {
   };
   sseService.on('message_read', onSameInstanceReadReceipt);
 
+  // Same-instance typing indicator: forward to the OTHER participant only.
+  const onSameInstanceTyping = (event) => {
+    if (!event || !event.chatId || !event.userId) return;
+    if (event.userId.toString() === userId) return; // our own typing
+    const cid = event.chatId.toString();
+    if (!userChatIds.has(cid)) return;
+    if (chatId && chatId !== cid) return;
+    sseService.sendEventToClient(res, 'typing', {
+      chatId: cid,
+      userId: event.userId.toString(),
+      typing: !!event.typing,
+      until: event.until || null,
+    });
+  };
+  sseService.on('typing', onSameInstanceTyping);
+
   const dbSyncInterval = setInterval(async () => {
     if (isChecking) return;
     isChecking = true;
@@ -708,6 +786,7 @@ exports.streamChatSSE = async (req, res) => {
     clearInterval(dbSyncInterval);
     sseService.off('new_message', onSameInstanceMessage);
     sseService.off('message_read', onSameInstanceReadReceipt);
+    sseService.off('typing', onSameInstanceTyping);
     removeClient();
     res.end();
   };

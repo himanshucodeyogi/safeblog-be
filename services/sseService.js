@@ -75,6 +75,26 @@ class SSEService extends EventEmitter {
   }
 
   /**
+   * Broadcast a typing indicator event
+   */
+  broadcastTyping(typingEvent, participantIds = []) {
+    this.emit('typing', typingEvent);
+
+    participantIds.forEach((participantId) => {
+      const pidStr = participantId.toString();
+      if (this.clients.has(pidStr)) {
+        const clientSet = this.clients.get(pidStr);
+        for (const client of clientSet) {
+          // Deliver unless the client is filtering for a different chat
+          if (!client.chatId || client.chatId === typingEvent.chatId.toString()) {
+            this.sendEventToClient(client.res, 'typing', typingEvent);
+          }
+        }
+      }
+    });
+  }
+
+  /**
    * Broadcast a message read receipt
    */
   broadcastReadReceipt(readReceipt, participantIds = []) {

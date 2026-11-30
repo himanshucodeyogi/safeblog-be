@@ -25,6 +25,9 @@ router.get('/users/search', chatController.searchUsers);
 // Conversations
 router.get('/conversations', chatController.getConversations);
 router.post('/conversations', chatController.getOrCreateConversation);
+
+// Typing indicator signal (real-time "typing..." for the other participant)
+router.post('/conversations/:chatId/typing', chatController.signalTyping);
 router.delete('/conversations/:chatId', chatController.deleteConversation);
 router.delete('/conversations/:chatId/messages', chatController.clearChatHistory);
 router.patch('/conversations/:chatId/mute', chatController.toggleMute);
