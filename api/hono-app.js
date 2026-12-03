@@ -65,13 +65,7 @@ app.get('/api/health', async (c) => {
 });
 
 // Direct alias for backward-compatible Phase 1 daily prompt
-app.get('/api/blogs/prompts/today', (c) =>
-  c.json({
-    prompt: "What's one thing you've been keeping to yourself lately?",
-    date: new Date().toISOString().split('T')[0],
-    activeWritersCount: 51,
-  })
-);
+app.get('/api/blogs/prompts/today', handler(blogController.getLegacyTodayPrompt));
 
 // ---------------------------------------------------------------- auth
 const auth = new Hono();
@@ -106,6 +100,14 @@ blogs.get('/today', middleware(optionalAuth), handler(blogController.getTodayDat
 blogs.get('/explore', middleware(optionalAuth), handler(blogController.getExploreFeed));
 blogs.get('/profile', middleware(optionalAuth), handler(blogController.getUserProfile));
 blogs.get('/calendar/review', middleware(authenticateToken), handler(blogController.getCalendarData));
+// Notifications must come before /:id so "notifications" is not treated as an id.
+blogs.get('/notifications', middleware(authenticateToken), handler(blogController.getNotifications));
+blogs.patch(
+  '/notifications/read',
+  middleware(authenticateToken),
+  handler(blogController.markNotificationsRead)
+);
+blogs.get('/:id/comments', middleware(optionalAuth), handler(blogController.getComments));
 // Specific ID route must come after the specific path routes (Express order)
 blogs.get('/:id', middleware(optionalAuth), handler(blogController.getEntryById));
 
@@ -116,6 +118,9 @@ blogs.put('/:id', handler(blogController.updateEntry));
 blogs.delete('/:id', handler(blogController.deleteEntry));
 blogs.post('/:id/like', handler(blogController.toggleLike));
 blogs.post('/:id/bookmark', handler(blogController.toggleBookmark));
+blogs.post('/:id/comments', handler(blogController.addComment));
+blogs.delete('/:id/comments/:commentId', handler(blogController.deleteComment));
+blogs.post('/authors/:id/follow', handler(blogController.toggleFollow));
 
 app.route('/api/blogs', blogs);
 

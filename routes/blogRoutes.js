@@ -9,6 +9,17 @@ router.get('/explore', optionalAuth, blogController.getExploreFeed);
 router.get('/profile', optionalAuth, blogController.getUserProfile);
 router.get('/calendar/review', authenticateToken, blogController.getCalendarData);
 
+// Notifications must come before /:id so "notifications" is not treated as an id.
+router.get('/notifications', authenticateToken, blogController.getNotifications);
+router.patch(
+  '/notifications/read',
+  authenticateToken,
+  blogController.markNotificationsRead
+);
+
+// Comments (read is public for public stories, writes require auth)
+router.get('/:id/comments', optionalAuth, blogController.getComments);
+
 // Specific ID route (must come after specific path routes)
 router.get('/:id', optionalAuth, blogController.getEntryById);
 
@@ -20,5 +31,8 @@ router.put('/:id', blogController.updateEntry);
 router.delete('/:id', blogController.deleteEntry);
 router.post('/:id/like', blogController.toggleLike);
 router.post('/:id/bookmark', blogController.toggleBookmark);
+router.post('/:id/comments', blogController.addComment);
+router.delete('/:id/comments/:commentId', blogController.deleteComment);
+router.post('/authors/:id/follow', blogController.toggleFollow);
 
 module.exports = router;

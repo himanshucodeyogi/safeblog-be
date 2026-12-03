@@ -5,6 +5,7 @@ require('dotenv').config();
 const connectToDatabase = require('../config/db');
 const authRoutes = require('../routes/authRoutes');
 const blogRoutes = require('../routes/blogRoutes');
+const blogController = require('../controllers/blogController');
 const chatRoutes = require('../routes/chatRoutes');
 
 const app = express();
@@ -58,13 +59,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // Direct alias for backward-compatible Phase 1 daily prompt
-app.get('/api/blogs/prompts/today', (req, res) => {
-  res.status(200).json({
-    prompt: "What's one thing you've been keeping to yourself lately?",
-    date: new Date().toISOString().split('T')[0],
-    activeWritersCount: 51,
-  });
-});
+app.get('/api/blogs/prompts/today', blogController.getLegacyTodayPrompt);
 
 // Modular Routes
 app.use('/api/auth', authRoutes);

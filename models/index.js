@@ -1,5 +1,7 @@
 const User = require('./User');
 const DecoyBlog = require('./DecoyBlog');
+const BlogComment = require('./BlogComment');
+const BlogNotification = require('./BlogNotification');
 const PrivateChat = require('./PrivateChat');
 const Message = require('./Message');
 
@@ -8,6 +10,10 @@ module.exports = {
   Users: User,
   DecoyBlog,
   DecoyBlogs: DecoyBlog,
+  BlogComment,
+  BlogComments: BlogComment,
+  BlogNotification,
+  BlogNotifications: BlogNotification,
   PrivateChat,
   PrivateChats: PrivateChat,
   Message,

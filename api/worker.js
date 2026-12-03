@@ -31,8 +31,10 @@ export { SafeBlogDO };
 // v5 = /api/chat/sync delta endpoint + clientMessageId idempotency,
 // v6 = encrypted PIN vault fields on User auth flows,
 // v7 = real-time presence SSE + immediate offline endpoint,
-// v8 = decoyToken on SECRET verifyPin/googleAuth + serverTime on /api/chat/poll).
-const DO_INSTANCE_NAME = 'safeblog-app-v8';
+// v8 = decoyToken on SECRET verifyPin/googleAuth + serverTime on /api/chat/poll,
+// v9 = decoy blog comments, notifications, follow/unfollow, real search/sort
+//      and timezone-correct Today/Calendar responses).
+const DO_INSTANCE_NAME = 'safeblog-app-v9';
 
 export default {
   async fetch(request, env) {

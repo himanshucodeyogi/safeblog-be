@@ -101,7 +101,7 @@ DecoyBlogSchema.pre('save', function (next) {
     const wordCount = this.content.trim().split(/\s+/).length;
     this.readTimeMinutes = Math.max(1, Math.ceil(wordCount / 200));
   }
-  if (this.isModified('likes')) {
+  if (this.isModified('likes') && this.likesCount < this.likes.length) {
     this.likesCount = this.likes.length;
   }
   next();

@@ -1,4 +1,9 @@
-const { DecoyBlog, User } = require('../models');
+const {
+  DecoyBlog,
+  User,
+  BlogComment,
+  BlogNotification,
+} = require('../models');
 
 // Daily prompt master repository (Matches Screenshots 1 & 5)
 const DAILY_PROMPTS = [
@@ -9,6 +14,203 @@ const DAILY_PROMPTS = [
   "Describe a place where you feel completely at ease.",
 ];
 
+const PUBLIC_BLOG_URL =
+  process.env.PUBLIC_BLOG_URL || 'https://blogspace.app';
+
+const MAX_TZ_OFFSET_MINUTES = 840; // UTC+14
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const clampTzOffset = (raw) => {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(-MAX_TZ_OFFSET_MINUTES, Math.min(MAX_TZ_OFFSET_MINUTES, value));
+};
+
+const getTzOffset = (req) =>
+  clampTzOffset(req.query?.tzOffset ?? req.body?.tzOffset ?? 0);
+
+// A calendar day in the user's local timezone, expressed as YYYY-MM-DD.
+const localDateKey = (date, tzOffset = 0) =>
+  new Date(new Date(date).getTime() + tzOffset * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+
+const startOfLocalDay = (date, tzOffset = 0) => {
+  const shifted = new Date(new Date(date).getTime() + tzOffset * 60 * 1000);
+  const utcMidnight = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate()
+  );
+  return new Date(utcMidnight - tzOffset * 60 * 1000);
+};
+
+const effectiveStreak = (user, tzOffset = 0) => {
+  if (!user) return 0;
+  const streak = Number(user.streakCount) || 0;
+  if (!user.lastActiveDate) return 0;
+
+  const todayKey = localDateKey(new Date(), tzOffset);
+  const yesterdayKey = localDateKey(new Date(Date.now() - DAY_MS), tzOffset);
+  const lastKey = localDateKey(user.lastActiveDate, tzOffset);
+
+  if (lastKey === todayKey || lastKey === yesterdayKey) return streak;
+  return 0;
+};
+
+const bumpStreak = async (userId, tzOffset = 0) => {
+  const user = await User.findById(userId);
+  if (!user) return;
+
+  const now = new Date();
+  const todayKey = localDateKey(now, tzOffset);
+  const lastKey = user.lastActiveDate
+    ? localDateKey(user.lastActiveDate, tzOffset)
+    : null;
+
+  if (lastKey === todayKey) return;
+
+  const yesterdayKey = localDateKey(new Date(now.getTime() - DAY_MS), tzOffset);
+  user.streakCount =
+    lastKey === yesterdayKey ? (user.streakCount || 0) + 1 : 1;
+  user.lastActiveDate = now;
+  await user.save();
+};
+
+const escapeRegex = (value) =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const dailyPromptFor = (now, tzOffset = 0) => {
+  const shiftedNow = new Date(now.getTime() + tzOffset * 60 * 1000);
+  const dayOfYear = Math.floor(
+    (shiftedNow.getTime() - Date.UTC(shiftedNow.getUTCFullYear(), 0, 0)) /
+      DAY_MS
+  );
+  return DAILY_PROMPTS[dayOfYear % DAILY_PROMPTS.length];
+};
+
+/**
+ * Adds viewer-specific flags and strips internal like/bookmark id arrays so
+ * public API responses stay small and safe.
+ */
+const decorateBlogs = (blogs, viewerId) => {
+  const viewer = viewerId ? viewerId.toString() : null;
+
+  return (blogs || []).map((blog) => {
+    const obj =
+      typeof blog.toObject === 'function'
+        ? blog.toObject({ virtuals: true })
+        : { ...blog };
+
+    const rawAuthor = obj.userId;
+    const authorId =
+      rawAuthor && rawAuthor._id
+        ? rawAuthor._id.toString()
+        : rawAuthor
+          ? rawAuthor.toString()
+          : '';
+
+    const likes = Array.isArray(obj.likes) ? obj.likes : [];
+    const bookmarks = Array.isArray(obj.bookmarks) ? obj.bookmarks : [];
+
+    obj.authorId = authorId;
+    obj.isOwn = viewer ? authorId === viewer : false;
+    obj.isLikedByMe = viewer
+      ? likes.some((id) => id.toString() === viewer)
+      : false;
+    obj.isBookmarkedByMe = viewer
+      ? bookmarks.some((id) => id.toString() === viewer)
+      : false;
+    // Seeded community posts carry a social-proof baseline in likesCount;
+    // real likes are appended to the array, so keep whichever is higher.
+    obj.likesCount = Math.max(Number(obj.likesCount) || 0, likes.length);
+    obj.bookmarksCount = bookmarks.length;
+    obj.commentsCount = Number(obj.commentsCount) || 0;
+
+    // Never expose the full lists of user ids.
+    delete obj.likes;
+    delete obj.bookmarks;
+
+    return obj;
+  });
+};
+
+const upsertNotification = async ({
+  userId,
+  actorId,
+  type,
+  blogId = null,
+  commentId = null,
+  commentText = '',
+}) => {
+  if (!userId || !actorId) return null;
+  if (userId.toString() === actorId.toString()) return null;
+
+  const query = {
+    userId,
+    actorId,
+    type,
+    blogId: blogId || null,
+  };
+  if (type === 'comment' && commentId) query.commentId = commentId;
+
+  try {
+    let notification = await BlogNotification.findOne(query);
+    if (notification) {
+      notification.isRead = false;
+      if (commentText) notification.commentText = commentText.slice(0, 300);
+      await notification.save();
+      return notification;
+    }
+
+    notification = await BlogNotification.create({
+      userId,
+      actorId,
+      type,
+      blogId: blogId || null,
+      commentId: commentId || null,
+      commentText: (commentText || '').slice(0, 300),
+    });
+    return notification;
+  } catch (error) {
+    console.error('[BlogController] notification error:', error.message);
+    return null;
+  }
+};
+
+const canViewBlog = (blog, viewerId) => {
+  if (!blog) return false;
+  if (blog.isPublic && !blog.isDraft) return true;
+  if (!viewerId) return false;
+  const ownerId =
+    blog.userId && blog.userId._id ? blog.userId._id : blog.userId;
+  return ownerId && ownerId.toString() === viewerId.toString();
+};
+
+/**
+ * Backward-compatible Phase 1 daily prompt endpoint.
+ * GET /api/blogs/prompts/today
+ */
+exports.getLegacyTodayPrompt = async (req, res) => {
+  try {
+    const now = new Date();
+    const tzOffset = getTzOffset(req);
+    const activeWriterIds = await DecoyBlog.distinct('userId', {
+      isPublic: true,
+      isDraft: false,
+      createdAt: { $gte: new Date(now.getTime() - 7 * DAY_MS) },
+    });
+
+    res.status(200).json({
+      prompt: dailyPromptFor(now, tzOffset),
+      date: localDateKey(now, tzOffset),
+      activeWritersCount: activeWriterIds.length,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
 /**
  * Get Today Tab Data (Screenshots 1 & 5)
  * GET /api/blogs/today
@@ -16,28 +218,26 @@ const DAILY_PROMPTS = [
 exports.getTodayData = async (req, res) => {
   try {
     const userId = req.user?.userId;
-
-    // Deterministic daily prompt based on day of the year
+    const tzOffset = getTzOffset(req);
     const now = new Date();
-    const dayOfYear = Math.floor((now - new Date(now.getFullYear(), 0, 0)) / (1000 * 60 * 60 * 24));
-    const promptText = DAILY_PROMPTS[dayOfYear % DAILY_PROMPTS.length];
+    const todayKey = localDateKey(now, tzOffset);
 
-    // Calculate last 7 days activity streak
+    // Deterministic daily prompt based on the user's local day of the year.
+    const promptText = dailyPromptFor(now, tzOffset);
+    const shiftedNow = new Date(now.getTime() + tzOffset * 60 * 1000);
+
     const last7Days = [];
     const dayNames = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
-    let userStreak = 1;
+    let userStreak = 0;
     let todayEntries = [];
 
     if (userId) {
       const user = await User.findById(userId);
-      if (user) {
-        userStreak = user.streakCount || 1;
-      }
+      userStreak = effectiveStreak(user, tzOffset);
 
-      // Check entries created in the last 7 days
-      const sevenDaysAgo = new Date();
-      sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+      const startToday = startOfLocalDay(now, tzOffset);
+      const sevenDaysAgo = new Date(startToday.getTime() - 6 * DAY_MS);
 
       const recentEntries = await DecoyBlog.find({
         userId,
@@ -45,54 +245,68 @@ exports.getTodayData = async (req, res) => {
       }).select('createdAt');
 
       const entryDates = new Set(
-        recentEntries.map((e) => new Date(e.createdAt).toISOString().split('T')[0])
+        recentEntries.map((entry) => localDateKey(entry.createdAt, tzOffset))
       );
 
-      for (let i = 6; i >= 0; i--) {
-        const d = new Date();
-        d.setDate(d.getDate() - i);
-        const dateStr = d.toISOString().split('T')[0];
+      for (let i = 6; i >= 0; i -= 1) {
+        const date = new Date(now.getTime() - i * DAY_MS);
+        const dateKey = localDateKey(date, tzOffset);
+        const shifted = new Date(date.getTime() + tzOffset * 60 * 1000);
         last7Days.push({
-          day: dayNames[d.getDay()],
-          date: dateStr,
-          hasEntry: entryDates.has(dateStr),
-          isToday: i === 0,
+          day: dayNames[shifted.getUTCDay()],
+          date: dateKey,
+          hasEntry: entryDates.has(dateKey),
+          isToday: dateKey === todayKey,
         });
       }
 
-      // Fetch today's entries for user
-      const startOfToday = new Date();
-      startOfToday.setHours(0, 0, 0, 0);
-
       todayEntries = await DecoyBlog.find({
         userId,
-        createdAt: { $gte: startOfToday },
-      }).sort({ createdAt: -1 });
+        createdAt: {
+          $gte: startToday,
+          $lt: new Date(startToday.getTime() + DAY_MS),
+        },
+      })
+        .populate(
+          'userId',
+          'username displayName avatarUrl bio profileColor emojiStatus'
+        )
+        .sort({ createdAt: -1 });
     } else {
-      // Default structure for unauthenticated/mock preview
-      for (let i = 6; i >= 0; i--) {
-        const d = new Date();
-        d.setDate(d.getDate() - i);
+      for (let i = 6; i >= 0; i -= 1) {
+        const date = new Date(now.getTime() - i * DAY_MS);
+        const dateKey = localDateKey(date, tzOffset);
+        const shifted = new Date(date.getTime() + tzOffset * 60 * 1000);
         last7Days.push({
-          day: dayNames[d.getDay()],
-          date: d.toISOString().split('T')[0],
-          hasEntry: i === 0,
-          isToday: i === 0,
+          day: dayNames[shifted.getUTCDay()],
+          date: dateKey,
+          hasEntry: false,
+          isToday: dateKey === todayKey,
         });
       }
     }
 
+    // "Writers active" is real: distinct public authors in the last 7 days.
+    const activeWriterIds = await DecoyBlog.distinct('userId', {
+      isPublic: true,
+      isDraft: false,
+      createdAt: { $gte: new Date(now.getTime() - 7 * DAY_MS) },
+    });
+
     res.status(200).json({
       success: true,
       today: {
-        dateHeader: now.toLocaleDateString('en-US', {
-          weekday: 'long',
-          month: 'short',
-          day: 'numeric',
-        }).toUpperCase(),
+        dateHeader: shiftedNow
+          .toLocaleDateString('en-US', {
+            weekday: 'long',
+            month: 'short',
+            day: 'numeric',
+            timeZone: 'UTC',
+          })
+          .toUpperCase(),
         dailyPrompt: {
           text: promptText,
-          activeWritersCount: 51,
+          activeWritersCount: activeWriterIds.length,
         },
         writingHabitNudge: {
           title: 'Build a daily writing habit',
@@ -101,10 +315,13 @@ exports.getTodayData = async (req, res) => {
         },
         streak: {
           streakDays: userStreak,
-          label: 'Keep the momentum going!',
+          label:
+            userStreak > 0
+              ? 'Keep the momentum going!'
+              : 'Write today to start a streak',
           days: last7Days,
         },
-        entries: todayEntries,
+        entries: decorateBlogs(todayEntries, userId),
       },
     });
   } catch (error) {
@@ -119,44 +336,105 @@ exports.getTodayData = async (req, res) => {
  */
 exports.getExploreFeed = async (req, res) => {
   try {
-    const { mood, tab = 'for_you', sort = 'most_liked', page = 1, limit = 10 } = req.query;
+    const {
+      mood,
+      tab = 'for_you',
+      sort = 'most_liked',
+      q,
+      page = 1,
+      limit = 10,
+    } = req.query;
 
+    const viewerId = req.user?.userId;
     const filter = { isPublic: true, isDraft: false };
 
     if (mood && mood !== 'All') {
       filter.mood = mood;
     }
 
-    // Following tab filter
-    if (tab === 'following' && req.user?.userId) {
-      const currentUser = await User.findById(req.user.userId);
-      if (currentUser && currentUser.following && currentUser.following.length > 0) {
-        filter.userId = { $in: currentUser.following };
-      } else {
-        return res.status(200).json({ success: true, count: 0, data: [], message: 'No stories from followed users yet' });
+    // Following tab filter.
+    if (tab === 'following') {
+      if (!viewerId) {
+        return res.status(200).json({
+          success: true,
+          count: 0,
+          total: 0,
+          page: 1,
+          pages: 1,
+          hasMore: false,
+          data: [],
+          message: 'Sign in to see stories from writers you follow',
+        });
       }
+
+      const currentUser = await User.findById(viewerId).select('following');
+      if (
+        !currentUser ||
+        !currentUser.following ||
+        currentUser.following.length === 0
+      ) {
+        return res.status(200).json({
+          success: true,
+          count: 0,
+          total: 0,
+          page: 1,
+          pages: 1,
+          hasMore: false,
+          data: [],
+          message: 'No stories from followed users yet',
+        });
+      }
+      filter.userId = { $in: currentUser.following };
     }
 
-    // Sort order
-    let sortQuery = { createdAt: -1 };
-    if (sort === 'most_liked') {
-      sortQuery = { likesCount: -1, createdAt: -1 };
+    // Free-text search across title, body and author.
+    const cleanQuery = typeof q === 'string' ? q.trim() : '';
+    if (cleanQuery) {
+      const rx = new RegExp(escapeRegex(cleanQuery), 'i');
+      const matchingAuthors = await User.find({
+        $or: [{ username: rx }, { displayName: rx }],
+      })
+        .select('_id')
+        .limit(50);
+
+      filter.$or = [
+        { title: rx },
+        { content: rx },
+        { mood: rx },
+        ...(matchingAuthors.length
+          ? [{ userId: { $in: matchingAuthors.map((user) => user._id) } }]
+          : []),
+      ];
     }
+
+    let sortQuery = { likesCount: -1, createdAt: -1 };
+    if (sort === 'newest') sortQuery = { createdAt: -1 };
+    if (sort === 'oldest') sortQuery = { createdAt: 1 };
+
+    const safeLimit = Math.max(1, Math.min(30, Number(limit) || 10));
+    const safePage = Math.max(1, Number(page) || 1);
 
     const blogs = await DecoyBlog.find(filter)
-      .populate('userId', 'username displayName avatarUrl')
+      .populate(
+        'userId',
+        'username displayName avatarUrl bio profileColor emojiStatus'
+      )
       .sort(sortQuery)
-      .skip((page - 1) * limit)
-      .limit(Number(limit));
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit);
 
     const total = await DecoyBlog.countDocuments(filter);
+    const pages = Math.ceil(total / safeLimit) || 1;
 
     res.status(200).json({
       success: true,
+      count: blogs.length,
       total,
-      page: Number(page),
-      pages: Math.ceil(total / limit) || 1,
-      data: blogs,
+      page: safePage,
+      pages,
+      hasMore: safePage < pages,
+      sort,
+      data: decorateBlogs(blogs, viewerId),
     });
   } catch (error) {
     console.error('[BlogController.getExploreFeed] Error:', error);
@@ -166,7 +444,7 @@ exports.getExploreFeed = async (req, res) => {
 
 /**
  * Calendar Review & Entries (Screenshots 3 & 8)
- * GET /api/blogs/calendar
+ * GET /api/blogs/calendar/review
  */
 exports.getCalendarData = async (req, res) => {
   try {
@@ -175,29 +453,54 @@ exports.getCalendarData = async (req, res) => {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
+    const tzOffset = getTzOffset(req);
     const { month, year, selectedDate } = req.query;
-    const now = new Date();
-    const queryYear = year ? parseInt(year, 10) : now.getFullYear();
-    const queryMonth = month ? parseInt(month, 10) - 1 : now.getMonth(); // 0-indexed
+    const shiftedNow = new Date(Date.now() + tzOffset * 60 * 1000);
 
-    const startOfMonth = new Date(queryYear, queryMonth, 1);
-    const endOfMonth = new Date(queryYear, queryMonth + 1, 0, 23, 59, 59, 999);
+    let queryYear = year
+      ? parseInt(year, 10)
+      : shiftedNow.getUTCFullYear();
+    let queryMonth = month
+      ? parseInt(month, 10) - 1
+      : shiftedNow.getUTCMonth();
+
+    if (!Number.isFinite(queryYear)) queryYear = shiftedNow.getUTCFullYear();
+    if (!Number.isFinite(queryMonth)) queryMonth = shiftedNow.getUTCMonth();
+    queryYear = Math.max(1970, Math.min(2100, queryYear));
+    queryMonth = Math.max(0, Math.min(11, queryMonth));
+
+    // Local month -> UTC query bounds.
+    const startOfMonth = new Date(
+      Date.UTC(queryYear, queryMonth, 1) - tzOffset * 60 * 1000
+    );
+    const endOfMonth = new Date(
+      Date.UTC(queryYear, queryMonth + 1, 1) - tzOffset * 60 * 1000 - 1
+    );
 
     const monthEntries = await DecoyBlog.find({
       userId,
       createdAt: { $gte: startOfMonth, $lte: endOfMonth },
-    }).sort({ createdAt: -1 });
+    })
+      .populate(
+        'userId',
+        'username displayName avatarUrl bio profileColor emojiStatus'
+      )
+      .sort({ createdAt: -1 });
 
     const activeDatesSet = new Set(
-      monthEntries.map((e) => new Date(e.createdAt).toISOString().split('T')[0])
+      monthEntries.map((entry) => localDateKey(entry.createdAt, tzOffset))
     );
 
     const user = await User.findById(userId);
 
-    // Selected day entries
-    const targetDateStr = selectedDate || now.toISOString().split('T')[0];
+    const todayKey = localDateKey(new Date(), tzOffset);
+    const selectedKey =
+      typeof selectedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)
+        ? selectedDate
+        : todayKey;
+
     const selectedDayEntries = monthEntries.filter(
-      (e) => new Date(e.createdAt).toISOString().split('T')[0] === targetDateStr
+      (entry) => localDateKey(entry.createdAt, tzOffset) === selectedKey
     );
 
     res.status(200).json({
@@ -205,14 +508,18 @@ exports.getCalendarData = async (req, res) => {
       calendar: {
         month: queryMonth + 1,
         year: queryYear,
-        monthName: startOfMonth.toLocaleString('en-US', { month: 'long', year: 'numeric' }),
+        monthName: new Date(queryYear, queryMonth, 1).toLocaleString('en-US', {
+          month: 'long',
+          year: 'numeric',
+        }),
         monthReview: {
-          dayStreak: user?.streakCount || 1,
+          dayStreak: effectiveStreak(user, tzOffset),
           daysActive: activeDatesSet.size,
           entriesCount: monthEntries.length,
         },
         activeDates: Array.from(activeDatesSet),
-        selectedDateEntries: selectedDayEntries,
+        selectedDate: selectedKey,
+        selectedDateEntries: decorateBlogs(selectedDayEntries, userId),
       },
     });
   } catch (error) {
@@ -241,6 +548,7 @@ exports.createEntry = async (req, res) => {
       dailyPromptText,
       isPromptResponse = false,
       tags = [],
+      tzOffset,
     } = req.body;
 
     if (!title || !content) {
@@ -248,7 +556,9 @@ exports.createEntry = async (req, res) => {
     }
 
     if (content.length > 30000) {
-      return res.status(400).json({ error: 'Content exceeds 30,000 character limit' });
+      return res
+        .status(400)
+        .json({ error: 'Content exceeds 30,000 character limit' });
     }
 
     const newBlog = await DecoyBlog.create({
@@ -265,26 +575,19 @@ exports.createEntry = async (req, res) => {
       tags,
     });
 
-    // Update streak if published (not a draft)
     if (!isDraft) {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-
-      const user = await User.findById(userId);
-      if (user) {
-        const lastActive = user.lastActiveDate ? new Date(user.lastActiveDate) : null;
-        if (!lastActive || lastActive < today) {
-          user.streakCount = (user.streakCount || 0) + 1;
-          user.lastActiveDate = new Date();
-          await user.save();
-        }
-      }
+      await bumpStreak(userId, clampTzOffset(tzOffset));
     }
+
+    const populated = await DecoyBlog.findById(newBlog._id).populate(
+      'userId',
+      'username displayName avatarUrl bio profileColor emojiStatus'
+    );
 
     res.status(201).json({
       success: true,
       message: isDraft ? 'Draft saved successfully' : 'Entry published successfully',
-      entry: newBlog,
+      entry: decorateBlogs([populated], userId)[0],
     });
   } catch (error) {
     console.error('[BlogController.createEntry] Error:', error);
@@ -298,21 +601,37 @@ exports.createEntry = async (req, res) => {
  */
 exports.getEntryById = async (req, res) => {
   try {
+    const viewerId = req.user?.userId;
     const blog = await DecoyBlog.findById(req.params.id).populate(
       'userId',
-      'username displayName avatarUrl bio'
+      'username displayName avatarUrl bio profileColor emojiStatus'
     );
 
     if (!blog) {
       return res.status(404).json({ error: 'Blog entry not found' });
     }
 
-    // If private entry, check ownership
-    if (!blog.isPublic && (!req.user || req.user.userId.toString() !== blog.userId._id.toString())) {
+    if (!canViewBlog(blog, viewerId)) {
       return res.status(403).json({ error: 'This entry is private' });
     }
 
-    res.status(200).json({ success: true, blog });
+    const decorated = decorateBlogs([blog], viewerId)[0];
+
+    let isFollowingAuthor = false;
+    if (viewerId && decorated.authorId && decorated.authorId !== viewerId.toString()) {
+      const viewer = await User.findById(viewerId).select('following');
+      isFollowingAuthor = Boolean(
+        viewer?.following?.some(
+          (id) => id.toString() === decorated.authorId
+        )
+      );
+    }
+
+    res.status(200).json({
+      success: true,
+      blog: decorated,
+      isFollowingAuthor,
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -335,17 +654,49 @@ exports.updateEntry = async (req, res) => {
       return res.status(403).json({ error: 'Not authorized to edit this entry' });
     }
 
-    const { title, content, mood, isPublic, isDraft, tags } = req.body;
-    if (title) blog.title = title;
-    if (content) blog.content = content;
-    if (mood) blog.mood = mood;
+    const {
+      title,
+      content,
+      mood,
+      isPublic,
+      isDraft,
+      tags,
+      dailyPromptText,
+      isPromptResponse,
+      tzOffset,
+    } = req.body;
+
+    const wasDraft = blog.isDraft;
+
+    if (title !== undefined) blog.title = title;
+    if (content !== undefined) blog.content = content;
+    if (mood !== undefined) blog.mood = mood;
     if (typeof isPublic === 'boolean') blog.isPublic = isPublic;
     if (typeof isDraft === 'boolean') blog.isDraft = isDraft;
     if (Array.isArray(tags)) blog.tags = tags;
+    if (dailyPromptText !== undefined) {
+      blog.dailyPrompt = {
+        promptText: dailyPromptText || null,
+        isPromptResponse: Boolean(isPromptResponse),
+      };
+    }
 
     await blog.save();
 
-    res.status(200).json({ success: true, blog });
+    // Publishing a draft counts as activity for the day.
+    if (wasDraft && !blog.isDraft) {
+      await bumpStreak(userId, clampTzOffset(tzOffset));
+    }
+
+    const populated = await DecoyBlog.findById(blog._id).populate(
+      'userId',
+      'username displayName avatarUrl bio profileColor emojiStatus'
+    );
+
+    res.status(200).json({
+      success: true,
+      blog: decorateBlogs([populated], userId)[0],
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -368,7 +719,11 @@ exports.deleteEntry = async (req, res) => {
       return res.status(403).json({ error: 'Not authorized to delete this entry' });
     }
 
-    await DecoyBlog.findByIdAndDelete(req.params.id);
+    await Promise.all([
+      BlogComment.deleteMany({ blogId: blog._id }),
+      BlogNotification.deleteMany({ blogId: blog._id }),
+      DecoyBlog.findByIdAndDelete(blog._id),
+    ]);
 
     res.status(200).json({ success: true, message: 'Blog entry deleted' });
   } catch (error) {
@@ -389,17 +744,41 @@ exports.toggleLike = async (req, res) => {
       return res.status(404).json({ error: 'Blog entry not found' });
     }
 
-    const alreadyLikedIndex = blog.likes.indexOf(userId);
+    if (!blog.isPublic && blog.userId.toString() !== userId.toString()) {
+      return res.status(403).json({ error: 'This entry is private' });
+    }
+
+    const alreadyLiked = blog.likes.some(
+      (id) => id.toString() === userId.toString()
+    );
     let liked = false;
 
-    if (alreadyLikedIndex > -1) {
-      blog.likes.splice(alreadyLikedIndex, 1);
+    if (alreadyLiked) {
+      blog.likes = blog.likes.filter(
+        (id) => id.toString() !== userId.toString()
+      );
+      await BlogNotification.deleteOne({
+        userId: blog.userId,
+        actorId: userId,
+        type: 'like',
+        blogId: blog._id,
+      });
     } else {
       blog.likes.push(userId);
       liked = true;
+      await upsertNotification({
+        userId: blog.userId,
+        actorId: userId,
+        type: 'like',
+        blogId: blog._id,
+      });
     }
 
-    blog.likesCount = blog.likes.length;
+    blog.likesCount = Math.max(
+      blog.likes.length,
+      (Number(blog.likesCount) || 0) + (liked ? 1 : -1),
+      0
+    );
     await blog.save();
 
     res.status(200).json({ success: true, liked, likesCount: blog.likesCount });
@@ -421,11 +800,19 @@ exports.toggleBookmark = async (req, res) => {
       return res.status(404).json({ error: 'Blog entry not found' });
     }
 
-    const bookmarkIndex = blog.bookmarks.indexOf(userId);
+    if (!blog.isPublic && blog.userId.toString() !== userId.toString()) {
+      return res.status(403).json({ error: 'This entry is private' });
+    }
+
+    const alreadyBookmarked = blog.bookmarks.some(
+      (id) => id.toString() === userId.toString()
+    );
     let bookmarked = false;
 
-    if (bookmarkIndex > -1) {
-      blog.bookmarks.splice(bookmarkIndex, 1);
+    if (alreadyBookmarked) {
+      blog.bookmarks = blog.bookmarks.filter(
+        (id) => id.toString() !== userId.toString()
+      );
     } else {
       blog.bookmarks.push(userId);
       bookmarked = true;
@@ -433,7 +820,285 @@ exports.toggleBookmark = async (req, res) => {
 
     await blog.save();
 
-    res.status(200).json({ success: true, bookmarked });
+    res.status(200).json({
+      success: true,
+      bookmarked,
+      bookmarksCount: blog.bookmarks.length,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Comments
+ * GET    /api/blogs/:id/comments
+ * POST   /api/blogs/:id/comments
+ * DELETE /api/blogs/:id/comments/:commentId
+ */
+exports.getComments = async (req, res) => {
+  try {
+    const viewerId = req.user?.userId;
+    const blog = await DecoyBlog.findById(req.params.id);
+    if (!blog) {
+      return res.status(404).json({ error: 'Blog entry not found' });
+    }
+    if (!canViewBlog(blog, viewerId)) {
+      return res.status(403).json({ error: 'This entry is private' });
+    }
+
+    const comments = await BlogComment.find({ blogId: blog._id })
+      .populate(
+        'userId',
+        'username displayName avatarUrl profileColor emojiStatus'
+      )
+      .sort({ createdAt: 1 });
+
+    const data = comments.map((comment) => {
+      const obj = comment.toObject({ virtuals: true });
+      const author = obj.userId;
+      obj.authorId = author?._id?.toString() || author?.toString() || '';
+      obj.isOwn = viewerId
+        ? obj.authorId === viewerId.toString()
+        : false;
+      return obj;
+    });
+
+    // Keep the stored counter in sync with the actual collection.
+    if (blog.commentsCount !== data.length) {
+      blog.commentsCount = data.length;
+      await blog.save();
+    }
+
+    res.status(200).json({
+      success: true,
+      count: data.length,
+      data,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+exports.addComment = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    const content = (req.body?.content || '').trim();
+
+    if (!content) {
+      return res.status(400).json({ error: 'Comment cannot be empty' });
+    }
+    if (content.length > 2000) {
+      return res
+        .status(400)
+        .json({ error: 'Comment cannot exceed 2,000 characters' });
+    }
+
+    const blog = await DecoyBlog.findById(req.params.id);
+    if (!blog) {
+      return res.status(404).json({ error: 'Blog entry not found' });
+    }
+    if (!canViewBlog(blog, userId)) {
+      return res.status(403).json({ error: 'This entry is private' });
+    }
+
+    const comment = await BlogComment.create({
+      blogId: blog._id,
+      userId,
+      content,
+    });
+
+    blog.commentsCount = await BlogComment.countDocuments({
+      blogId: blog._id,
+    });
+    await blog.save();
+
+    await upsertNotification({
+      userId: blog.userId,
+      actorId: userId,
+      type: 'comment',
+      blogId: blog._id,
+      commentId: comment._id,
+      commentText: content,
+    });
+
+    const populated = await BlogComment.findById(comment._id).populate(
+      'userId',
+      'username displayName avatarUrl profileColor emojiStatus'
+    );
+    const obj = populated.toObject({ virtuals: true });
+    const author = obj.userId;
+    obj.authorId = author?._id?.toString() || author?.toString() || '';
+    obj.isOwn = true;
+
+    res.status(201).json({
+      success: true,
+      comment: obj,
+      commentsCount: blog.commentsCount,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+exports.deleteComment = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    const comment = await BlogComment.findById(req.params.commentId);
+
+    if (!comment) {
+      return res.status(404).json({ error: 'Comment not found' });
+    }
+
+    const blog = await DecoyBlog.findById(comment.blogId);
+    if (!blog) {
+      return res.status(404).json({ error: 'Blog entry not found' });
+    }
+
+    const isCommentOwner = comment.userId.toString() === userId.toString();
+    const isBlogOwner = blog.userId.toString() === userId.toString();
+    if (!isCommentOwner && !isBlogOwner) {
+      return res
+        .status(403)
+        .json({ error: 'Not authorized to delete this comment' });
+    }
+
+    await Promise.all([
+      BlogComment.findByIdAndDelete(comment._id),
+      BlogNotification.deleteMany({ commentId: comment._id }),
+    ]);
+
+    blog.commentsCount = await BlogComment.countDocuments({
+      blogId: blog._id,
+    });
+    await blog.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Comment deleted',
+      commentsCount: blog.commentsCount,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Toggle Follow on a writer
+ * POST /api/blogs/authors/:id/follow
+ */
+exports.toggleFollow = async (req, res) => {
+  try {
+    const viewerId = req.user?.userId;
+    const targetId = req.params.id;
+
+    if (!targetId || targetId === viewerId.toString()) {
+      return res.status(400).json({ error: 'You cannot follow yourself' });
+    }
+
+    const [viewer, target] = await Promise.all([
+      User.findById(viewerId),
+      User.findById(targetId),
+    ]);
+
+    if (!target) {
+      return res.status(404).json({ error: 'Writer not found' });
+    }
+    if (!viewer) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    const isFollowing = viewer.following.some(
+      (id) => id.toString() === targetId.toString()
+    );
+
+    if (isFollowing) {
+      viewer.following = viewer.following.filter(
+        (id) => id.toString() !== targetId.toString()
+      );
+      target.followers = target.followers.filter(
+        (id) => id.toString() !== viewerId.toString()
+      );
+      await BlogNotification.deleteOne({
+        userId: target._id,
+        actorId: viewer._id,
+        type: 'follow',
+      });
+    } else {
+      viewer.following.push(target._id);
+      target.followers.push(viewer._id);
+      await upsertNotification({
+        userId: target._id,
+        actorId: viewer._id,
+        type: 'follow',
+      });
+    }
+
+    await Promise.all([viewer.save(), target.save()]);
+
+    res.status(200).json({
+      success: true,
+      following: !isFollowing,
+      followersCount: target.followers.length,
+      followingCount: target.following.length,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Notifications (bell)
+ * GET   /api/blogs/notifications
+ * PATCH /api/blogs/notifications/read
+ */
+exports.getNotifications = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+
+    const notifications = await BlogNotification.find({ userId })
+      .populate(
+        'actorId',
+        'username displayName avatarUrl profileColor emojiStatus'
+      )
+      .populate('blogId', 'title mood isPublic isDraft')
+      .sort({ createdAt: -1 })
+      .limit(60);
+
+    const unreadCount = await BlogNotification.countDocuments({
+      userId,
+      isRead: false,
+    });
+
+    const data = notifications.map((notification) => {
+      const obj = notification.toObject({ virtuals: true });
+      obj.actor = obj.actorId;
+      obj.blog = obj.blogId;
+      delete obj.actorId;
+      delete obj.blogId;
+      return obj;
+    });
+
+    res.status(200).json({
+      success: true,
+      unreadCount,
+      count: data.length,
+      data,
+    });
+  } catch (error) {
+    console.error('[BlogController.getNotifications] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+exports.markNotificationsRead = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    await BlogNotification.updateMany(
+      { userId, isRead: false },
+      { $set: { isRead: true } }
+    );
+    res.status(200).json({ success: true, unreadCount: 0 });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -441,7 +1106,7 @@ exports.toggleBookmark = async (req, res) => {
 
 /**
  * Get Profile Tab Data (Screenshots 4 & 9)
- * GET /api/blogs/user/profile
+ * GET /api/blogs/profile
  */
 exports.getUserProfile = async (req, res) => {
   try {
@@ -450,38 +1115,66 @@ exports.getUserProfile = async (req, res) => {
       return res.status(400).json({ error: 'Target user ID is required' });
     }
 
+    const viewerId = req.user?.userId;
     const user = await User.findById(targetUserId);
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const isOwner = req.user && req.user.userId.toString() === targetUserId.toString();
+    const isOwner = Boolean(
+      viewerId && viewerId.toString() === targetUserId.toString()
+    );
 
-    // Published posts
-    const posts = await DecoyBlog.find({
-      userId: targetUserId,
-      isPublic: true,
-      isDraft: false,
-    }).sort({ createdAt: -1 });
+    // The owner sees their private ("only me") entries here too; visitors only
+    // see public stories.
+    const postFilter = { userId: targetUserId, isDraft: false };
+    if (!isOwner) postFilter.isPublic = true;
 
-    // Drafts (Owner only)
+    const posts = await DecoyBlog.find(postFilter)
+      .populate(
+        'userId',
+        'username displayName avatarUrl bio profileColor emojiStatus'
+      )
+      .sort({ createdAt: -1 });
+
     let drafts = [];
     if (isOwner) {
       drafts = await DecoyBlog.find({
         userId: targetUserId,
         isDraft: true,
-      }).sort({ updatedAt: -1 });
+      })
+        .populate(
+          'userId',
+          'username displayName avatarUrl bio profileColor emojiStatus'
+        )
+        .sort({ updatedAt: -1 });
     }
 
-    // Saved / Bookmarks (Owner only)
     let saved = [];
     if (isOwner) {
       saved = await DecoyBlog.find({
         bookmarks: targetUserId,
       })
-        .populate('userId', 'username displayName avatarUrl')
+        .populate(
+          'userId',
+          'username displayName avatarUrl bio profileColor emojiStatus'
+        )
         .sort({ createdAt: -1 });
     }
+
+    let isFollowing = false;
+    if (viewerId && !isOwner) {
+      const viewer = await User.findById(viewerId).select('following');
+      isFollowing = Boolean(
+        viewer?.following?.some(
+          (id) => id.toString() === targetUserId.toString()
+        )
+      );
+    }
+
+    const decoratedPosts = decorateBlogs(posts, viewerId);
+    const decoratedSaved = decorateBlogs(saved, viewerId);
+    const decoratedDrafts = decorateBlogs(drafts, viewerId);
 
     res.status(200).json({
       success: true,
@@ -491,18 +1184,25 @@ exports.getUserProfile = async (req, res) => {
         displayName: user.displayName || user.username,
         bio: user.bio,
         avatarUrl: user.avatarUrl,
-        initials: (user.displayName || user.username).substring(0, 2).toUpperCase(),
-        followersCount: user.followersCount || 0,
-        followingCount: user.followingCount || 0,
-        shareUrl: `https://blogspace.app/u/${user.username}`,
+        profileColor: user.profileColor,
+        emojiStatus: user.emojiStatus,
+        initials: (user.displayName || user.username)
+          .substring(0, 2)
+          .toUpperCase(),
+        followersCount: user.followers?.length || 0,
+        followingCount: user.following?.length || 0,
+        isOwner,
+        isFollowing,
+        shareUrl: `${PUBLIC_BLOG_URL.replace(/\/+$/, '')}/u/${user.username}`,
+        joinedAt: user.createdAt,
         counts: {
-          posts: posts.length,
-          saved: saved.length,
-          drafts: drafts.length,
+          posts: decoratedPosts.length,
+          saved: decoratedSaved.length,
+          drafts: decoratedDrafts.length,
         },
-        posts,
-        saved,
-        drafts,
+        posts: decoratedPosts,
+        saved: decoratedSaved,
+        drafts: decoratedDrafts,
       },
     });
   } catch (error) {
