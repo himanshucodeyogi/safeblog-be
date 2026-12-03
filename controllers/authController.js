@@ -205,6 +205,12 @@ exports.verifyPin = async (req, res) => {
         email: user.email,
         username: user.username,
       });
+      const decoyToken = generateToken({
+        userId: user._id,
+        mode: 'DECOY',
+        email: user.email,
+        username: user.username,
+      });
 
       return res.status(200).json({
         success: true,
@@ -213,6 +219,7 @@ exports.verifyPin = async (req, res) => {
         syncAnimationDurationMs: 1500, // Matches PRD: 1.5s fake "Syncing Entries" animation
         requiresPin: false,
         token: secretToken,
+        decoyToken,
         user: publicUser(user),
       });
     }
@@ -377,12 +384,19 @@ exports.googleAuth = async (req, res) => {
             email: user.email,
             username: user.username,
           });
+          const decoyToken = generateToken({
+            userId: user._id,
+            mode: 'DECOY',
+            email: user.email,
+            username: user.username,
+          });
           return res.status(200).json({
             success: true,
             mode: 'SECRET',
             route: '/secret/chat',
             requiresPin: false,
             token: secretToken,
+            decoyToken,
             verificationMethod,
             user: publicUser(user),
           });

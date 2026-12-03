@@ -1535,6 +1535,7 @@ exports.pollGhostNotifications = async (req, res) => {
 
     res.status(200).json({
       success: true,
+      serverTime: new Date().toISOString(),
       hasNewMessages: unreadMessages.length > 0,
       unreadCount: unreadMessages.length,
       // Disguised dynamic dummy blog prompt (Stealth engine)
