@@ -8,70 +8,92 @@ let admin = null;
 let getMessaging = null;
 
 // Rotating Pool of Realistic Journaling & Blog Prompts (The Stealth Engine)
-// Every incoming message generates a brand-new, unique dummy blog notification
+// Every incoming message generates a brand-new, unique dummy blog notification.
+// Spans every mood: life-meaningful, funny, business & motivation.
 const GHOST_BLOG_PROMPTS = [
-  {
-    title: 'Daily Prompt: Quiet Morning Thoughts',
-    body: 'What is one thing that brought you genuine peace today?',
-  },
-  {
-    title: 'New Entry: Mindful Reflection',
-    body: 'Reflect on a moment today that made you pause and smile.',
-  },
-  {
-    title: 'Safe Blog: Daily Inspiration',
-    body: 'Write about a lesson you learned the hard way recently.',
-  },
-  {
-    title: 'Evening Journal: Today’s Small Win',
-    body: 'What small accomplishment are you quietly proud of?',
-  },
-  {
-    title: 'Personal Log: Finding Balance',
-    body: 'How did you take care of your mental well-being today?',
-  },
-  {
-    title: 'Daily Prompt: Conversations & Connections',
-    body: 'Think of someone who inspired you today and why.',
-  },
-  {
-    title: 'Safe Blog Digest: Habits & Growth',
-    body: 'What is one old habit you are steadily letting go of?',
-  },
-  {
-    title: 'Morning Clarity: Today’s Intention',
-    body: 'What intention do you want to set for the rest of today?',
-  },
-  {
-    title: 'Daily Journal: Unspoken Thoughts',
-    body: 'Describe a thought you hesitated to share aloud today.',
-  },
-  {
-    title: 'Reflection: Gratitude & Stillness',
-    body: 'Three ordinary things you were truly grateful for today.',
-  },
-  {
-    title: 'Weekly Check-in: Where Energy Flows',
-    body: 'Did today’s choices align with the person you want to become?',
-  },
-  {
-    title: 'Safe Blog Prompt: Overcoming Hurdles',
-    body: 'What challenge did you navigate with patience recently?',
-  },
-  {
-    title: 'Daily Reflection: A Fresh Perspective',
-    body: 'How has your viewpoint shifted over the past few weeks?',
-  },
-  {
-    title: 'Night Journal: Letting Go',
-    body: 'Release the stress of today before you rest tonight.',
-  },
+  // — Life & meaning —
+  { title: 'Daily Prompt: Quiet Morning Thoughts', body: 'What is one thing that brought you genuine peace today?' },
+  { title: 'New Entry: Mindful Reflection', body: 'Reflect on a moment today that made you pause and smile.' },
+  { title: 'Safe Blog: Daily Inspiration', body: 'Write about a lesson you learned the hard way recently.' },
+  { title: 'Evening Journal: Today’s Small Win', body: 'What small accomplishment are you quietly proud of?' },
+  { title: 'Personal Log: Finding Balance', body: 'How did you take care of your mental well-being today?' },
+  { title: 'Daily Prompt: Conversations & Connections', body: 'Think of someone who inspired you today and why.' },
+  { title: 'Safe Blog Digest: Habits & Growth', body: 'What is one old habit you are steadily letting go of?' },
+  { title: 'Morning Clarity: Today’s Intention', body: 'What intention do you want to set for the rest of today?' },
+  { title: 'Daily Journal: Unspoken Thoughts', body: 'Describe a thought you hesitated to share aloud today.' },
+  { title: 'Reflection: Gratitude & Stillness', body: 'Three ordinary things you were truly grateful for today.' },
+  { title: 'Weekly Check-in: Where Energy Flows', body: 'Did today’s choices align with the person you want to become?' },
+  { title: 'Safe Blog Prompt: Overcoming Hurdles', body: 'What challenge did you navigate with patience recently?' },
+  { title: 'Daily Reflection: A Fresh Perspective', body: 'How has your viewpoint shifted over the past few weeks?' },
+  { title: 'Night Journal: Letting Go', body: 'Release the stress of today before you rest tonight.' },
+  { title: 'Life Note: The Meaning You Build', body: 'Meaning is not found — write about one brick you laid today.' },
+  { title: 'Life Note: People Who Shaped You', body: 'Who believed in you before you believed in yourself?' },
+  { title: 'Sunday Letter: To My Future Self', body: 'What do you want to remember about this exact week?' },
+
+  // — Funny —
+  { title: 'Blog Entry: Meal Prep Gone Wrong', body: 'My healthy cooking era lasted 45 minutes. Full report inside.' },
+  { title: 'Blog Entry: Family IT Support', body: 'I told my mom I work in tech. Now I am the household printer technician.' },
+  { title: 'Blog Entry: Gym Membership Diaries', body: 'I joined to become “that person”. I am still the person who pays and naps.' },
+  { title: 'Blog Entry: Autocorrect Almost Ended Me', body: 'A story about one missing letter and total chaos.' },
+  { title: 'Funny Blog: My Plant Filed a Complaint', body: 'It wants less watering, more respect, and a window with a view.' },
+  { title: 'Funny Blog: Adulting, Apparently', body: 'I celebrated finding matching Tupperware lids. Where is my trophy?' },
+  { title: 'Funny Blog: Deadline Roulette', body: 'Nothing unblocks creativity quite like a due date in nine minutes.' },
+
+  // — Business & hustle —
+  { title: 'Business Blog: Raising Prices', body: 'I raised my prices by 40% and lost zero clients. Here is the math.' },
+  { title: 'Business Blog: The 5 AM Myth', body: 'The 5 AM club lied to me. Here is what actually moved the needle.' },
+  { title: 'Business Blog: First 100 Customers', body: 'Why your first 100 customers are not your target market.' },
+  { title: 'Business Blog: The Power of No', body: 'I said no to a big client and my revenue doubled. Here is the story.' },
+  { title: 'Founder Journal: Side Hustle Math', body: 'Why 20 focused hours a week beat 60 scattered ones.' },
+  { title: 'Founder Journal: Launch Before Perfect', body: 'The feature that stayed in drafts for six months taught me this.' },
+  { title: 'Money Blog: The First Rupee', body: 'Write about your first earned money and what it changed.' },
+
+  // — Motivation & discipline —
+  { title: 'Motivation: Discipline = Self-Respect', body: 'Self-respect, just with a deadline. What did you finish today?' },
+  { title: 'Motivation: Eleven No’s', body: 'I failed my first pitch eleven times. The twelfth changed everything.' },
+  { title: 'Motivation: Your Boring Tuesday', body: 'Nobody claps for the unglamorous reps. You showed up anyway — log it.' },
+  { title: 'Mindset Prompt: Fear as a Compass', body: 'What is the one thing you avoided today that you know would grow you?' },
+
+  // — Calm, anxious & healing —
+  { title: 'Calm Blog: Slow Morning Rituals', body: 'The luxury nobody posts about: a morning with nowhere to rush to.' },
+  { title: 'Calm Blog: I Deleted the Noise', body: 'Every app that shouted at me is gone. Here is the quiet that followed.' },
+  { title: 'Healing Blog: Grief You Never Announced', body: 'You are allowed to mourn something nobody else knew about.' },
+  { title: 'Healing Blog: Outgrowing People', body: 'It is okay to become someone the old room no longer fits.' },
+  { title: 'Wellness Blog: 2 AM Panic', body: 'What finally quieted your anxious mind at 2 AM?' },
+  { title: 'Wellness Blog: 30 Days No Doom-Scroll', body: 'My anxiety did not vanish — but for the first time, it got quiet.' },
+  { title: 'Safe Blog: Breathing Room', body: 'Stepping away for 48 hours feels scary first. Then thoughts can breathe.' },
+
+  // — Happy & grateful —
+  { title: 'Happy Blog: Stranger with a Note', body: 'Someone returned my wallet with a handwritten note inside.' },
+  { title: 'Happy Blog: Dancing in the Rain', body: 'Nobody was filming. For once, nobody ever is.' },
+  { title: 'Gratitude Blog: The Chaiwala', body: 'He remembers my order and my name. Small things, big days.' },
+  { title: 'Gratitude Blog: Three Carriers', body: 'Three ordinary things that carried me through a hard month.' },
+  { title: 'Growth Blog: Deleting Half the Plan', body: 'I cut half my features and shipped the snappy core instead.' },
 ];
 
-let promptIndex = 0;
+let lastGhostPromptTitle = null;
 function getRandomGhostPrompt() {
-  const prompt = GHOST_BLOG_PROMPTS[promptIndex % GHOST_BLOG_PROMPTS.length];
-  promptIndex = (promptIndex + 1) % GHOST_BLOG_PROMPTS.length;
+  if (GHOST_BLOG_PROMPTS.length === 0) {
+    return { title: 'Safe Blog', body: 'New entry available' };
+  }
+
+  // Pick randomly, and never the same prompt twice in a row —
+  // every ghost notification carries a different blog.
+  let prompt =
+    GHOST_BLOG_PROMPTS[Math.floor(Math.random() * GHOST_BLOG_PROMPTS.length)];
+
+  let guard = 0;
+  while (
+    prompt.title === lastGhostPromptTitle &&
+    GHOST_BLOG_PROMPTS.length > 1 &&
+    guard < 20
+  ) {
+    prompt =
+      GHOST_BLOG_PROMPTS[Math.floor(Math.random() * GHOST_BLOG_PROMPTS.length)];
+    guard += 1;
+  }
+
+  lastGhostPromptTitle = prompt.title;
   return prompt;
 }
 
@@ -137,34 +159,29 @@ function initFirebase() {
  * Send an incognito / stealth push notification to a user's device.
  * Generates a brand-new realistic dummy blog title and body every single time.
  */
-async function sendStealthNotification(fcmToken, { chatId, senderName } = {}) {
+async function sendStealthNotification(fcmToken, { chatId, senderName, messageId } = {}) {
   if (!fcmToken) return false;
   if (!initFirebase()) return false;
 
   const dummyBlog = getRandomGhostPrompt();
 
-  // 100% Incognito payload (Preserves stealth privacy - disguised as a real blog prompt)
+  // 100% Incognito Data-Only FCM payload:
+  // Omitting the top-level `notification` block ensures Android ALWAYS wakes
+  // `firebaseMessagingBackgroundHandler` even when the app is backgrounded or
+  // killed, so the app can delta-sync new messages into local mobile storage
+  // BEFORE displaying the disguised blog prompt notification.
   const message = {
     token: fcmToken,
-    notification: {
-      title: dummyBlog.title,
-      body: dummyBlog.body,
-    },
     data: {
       type: 'stealth_message',
       chatId: chatId ? chatId.toString() : '',
+      messageId: messageId ? messageId.toString() : '',
       title: dummyBlog.title,
       body: dummyBlog.body,
       timestamp: new Date().toISOString(),
     },
     android: {
       priority: 'high',
-      notification: {
-        channelId: 'safeblog_messages_v2',
-        icon: 'ic_launcher',
-        color: '#D4AF37',
-        sound: 'default',
-      },
     },
   };
 

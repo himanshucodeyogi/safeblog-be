@@ -90,6 +90,13 @@ auth.put(
   handler(authController.updatePins)
 );
 
+// Telegram-style profile customization (own profile)
+auth.put(
+  '/profile',
+  middleware(authenticateToken),
+  handler(authController.updateProfile)
+);
+
 app.route('/api/auth', auth);
 
 // ---------------------------------------------------------------- blogs
@@ -125,6 +132,10 @@ chat.patch('/presence/heartbeat', handler(chatController.heartbeatPresence));
 chat.use('*', middleware(requireMode('SECRET')));
 
 chat.get('/users/search', handler(chatController.searchUsers));
+
+  // Real GIF search (Giphy/Tenor proxy; see services/gifService.js)
+  chat.get('/gifs', handler(chatController.getGifs));
+chat.get('/sync', handler(chatController.syncDelta));
 chat.get('/conversations', handler(chatController.getConversations));
 chat.post('/conversations', handler(chatController.getOrCreateConversation));
 chat.post('/conversations/:chatId/typing', handler(chatController.signalTyping));
@@ -135,10 +146,16 @@ chat.patch('/conversations/:chatId/archive', handler(chatController.toggleArchiv
 chat.patch('/conversations/:chatId/pin', handler(chatController.togglePinChat));
 chat.patch('/conversations/:chatId/pin-message', handler(chatController.togglePinMessage));
 chat.patch('/conversations/:chatId/timer', handler(chatController.setSelfDestructTimer));
+// Telegram-style LOCAL contact customization (custom name / emoji / color per chat)
+chat.put(
+  '/conversations/:chatId/contact-profile',
+  handler(chatController.updateContactProfile)
+);
 chat.get('/conversations/:chatId/messages', handler(chatController.getMessages));
 
 chat.post('/messages', handler(chatController.sendMessage));
 chat.delete('/messages/:messageId', handler(chatController.deleteMessage));
+  chat.put('/messages/:messageId', handler(chatController.editMessage));
 chat.patch('/messages/read', handler(chatController.markAsRead));
 chat.post('/messages/:messageId/react', handler(chatController.addReaction));
 

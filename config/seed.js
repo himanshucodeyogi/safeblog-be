@@ -6,28 +6,28 @@ async function seed() {
   console.log('[Seed] Connecting to MongoDB...');
   await connectToDatabase();
 
-  console.log('[Seed] Checking for default user @krishna_codeyogi...');
-  let krishna = await User.findOne({ username: 'krishna_codeyogi' });
+  console.log('[Seed] Checking for default user @kevin_writes...');
+  let kevin = await User.findOne({ username: 'kevin_writes' });
 
   const blogPinHash = await User.hashPin('1234');
   const safePinHash = await User.hashPin('9999');
 
-  if (!krishna) {
-    krishna = await User.create({
-      username: 'krishna_codeyogi',
-      displayName: 'Krishna Codeyogi',
-      email: 'krishna@safeblog.app',
-      bio: 'Building apps & documenting daily thoughts.',
+  if (!kevin) {
+    kevin = await User.create({
+      username: 'kevin_writes',
+      displayName: 'Kevin',
+      email: 'kevin_writes@safeblog.app',
+      bio: 'Startup stories, discipline diaries and honest reflections.',
       blogPinHash,
       safePinHash,
       streakCount: 1,
     });
-    console.log('[Seed] Created @krishna_codeyogi with PINs: Blog=1234, Safe=9999');
+    console.log('[Seed] Created @kevin_writes with PINs: Blog=1234, Safe=9999');
   } else {
-    krishna.blogPinHash = blogPinHash;
-    krishna.safePinHash = safePinHash;
-    await krishna.save();
-    console.log('[Seed] Updated @krishna_codeyogi with PINs: Blog=1234, Safe=9999');
+    kevin.blogPinHash = blogPinHash;
+    kevin.safePinHash = safePinHash;
+    await kevin.save();
+    console.log('[Seed] Updated @kevin_writes with PINs: Blog=1234, Safe=9999');
   }
 
   // Create or update contact Rakesh Sehgal Sir
@@ -43,14 +43,14 @@ async function seed() {
     console.log('[Seed] Created contact @rakesh_sehgal');
   }
 
-  // Create conversation between Krishna and Rakesh if not existing
+  // Create conversation between Kevin and Rakesh if not existing
   let chat = await PrivateChat.findOne({
-    participants: { $all: [krishna._id, rakesh._id] },
+    participants: { $all: [kevin._id, rakesh._id] },
   });
 
   if (!chat) {
     chat = await PrivateChat.create({
-      participants: [krishna._id, rakesh._id],
+      participants: [kevin._id, rakesh._id],
       lastMessagePreview: '7827405083',
       lastMessageAt: new Date(),
       lastMessageSender: rakesh._id,
@@ -63,11 +63,11 @@ async function seed() {
         senderId: rakesh._id,
         text: 'beta koshish jari hai. har district se alag alag support rehta hai.',
         timestamp: new Date('2025-08-11T17:09:00'),
-        reactions: [{ user: krishna._id, emoji: '❤️' }],
+        reactions: [{ user: kevin._id, emoji: '❤️' }],
       },
       {
         chatId: chat._id,
-        senderId: krishna._id,
+        senderId: kevin._id,
         text: 'Sir g, aaj ki meeting ka uddeshya kya tha?',
         timestamp: new Date('2025-09-05T18:50:00'),
         isRead: true,
@@ -83,11 +83,11 @@ async function seed() {
         senderId: rakesh._id,
         text: 'Isliye students se baat karna chahte they',
         timestamp: new Date('2025-09-07T10:11:30'),
-        reactions: [{ user: krishna._id, emoji: '❤️' }],
+        reactions: [{ user: kevin._id, emoji: '❤️' }],
       },
       {
         chatId: chat._id,
-        senderId: krishna._id,
+        senderId: kevin._id,
         text: 'Good evening sir g, apna number share kar dijiye. Mere papa ji aapse baat karna chahte hain.',
         timestamp: new Date('2025-09-09T18:02:00'),
         isRead: true,
@@ -109,11 +109,11 @@ async function seed() {
   }
 
   // Create sample decoy blogs
-  const blogCount = await DecoyBlog.countDocuments({ userId: krishna._id });
+  const blogCount = await DecoyBlog.countDocuments({ userId: kevin._id });
   if (blogCount === 0) {
     await DecoyBlog.create([
       {
-        userId: krishna._id,
+        userId: kevin._id,
         title: 'Shipped v1 after 3 weeks of late nights',
         content:
           'Deleted half the features I originally planned and focused only on making the core loop feel snappy. Best decision I made this month.',
@@ -125,7 +125,7 @@ async function seed() {
         readTimeMinutes: 1,
       },
       {
-        userId: krishna._id,
+        userId: kevin._id,
         title: 'Death of the mind, or just quiet?',
         content:
           'Sometimes stepping away from notifications for 48 hours feels scary at first, and then suddenly your thoughts have room to breathe again.',

@@ -14,4 +14,7 @@ router.get('/me', authenticateToken, authController.getMe);
 router.post('/fcm-token', authenticateToken, authController.updateFcmToken);
 router.put('/pins', authenticateToken, requireMode('SECRET'), authController.updatePins);
 
+// Telegram-style profile customization (own profile: name, bio, photo, color, emoji status)
+router.put('/profile', authenticateToken, authController.updateProfile);
+
 module.exports = router;

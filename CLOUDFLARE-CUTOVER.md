@@ -102,6 +102,22 @@ node test/cf_smoke_test.js https://safeblog-be.<your-subdomain>.workers.dev
   (no secret needed unless rotating)
 - The APK now points at the Workers URL (`api_config.dart` updated)
 
+## Multi-Cloudflare Account Deployment (Load Sharing + Failover)
+
+The mobile app includes a client-side load balancer (`mobile/lib/services/backend_pool.dart`)
+that distributes requests round-robin across multiple Cloudflare Worker deployments and
+automatically fails over (with cooldown) if any account hits rate/quota limits (`429`, `503`,
+timeouts, or network errors).
+
+To deploy to additional Cloudflare accounts:
+1. Log in to the target Cloudflare account: `npx wrangler login`
+2. Ensure `.env` has the **exact same** `MONGODB_URI`, `JWT_SECRET`, and `GOOGLE_CLIENT_ID`
+   (and optionally `BACKEND_NODES=https://worker1.workers.dev,https://worker2.workers.dev`).
+3. Run `.\deploy-cf-secrets.ps1`
+4. Add the new `https://safeblog-be.<subdomain>.workers.dev` URL to `ApiConfig.productionUrls`
+   in `mobile/lib/config/api_config.dart` (or set `BACKEND_NODES` so existing APKs discover it
+   automatically via `/api/chat/sync`).
+
 ## Cost / limits note
 
 - Durable Objects are available on the free plan with limits; Workers **paid

@@ -7,9 +7,17 @@
  * across requests — plain Workers tear down I/O objects (sockets, monitors)
  * at the end of every request, which breaks connection pooling entirely.
  *
- * A single DO instance named "safeblog" serves all traffic. For this app's
- * scale (a stealth chat between two phones) one instance is plenty, and it
- * behaves like a small always-warm Node process.
+ * A single DO instance serves all traffic. For this app's scale (a stealth
+ * chat between two phones) one instance is plenty and it behaves like a small
+ * always-warm Node process.
+ *
+ * The instance NAME is the deployment lever: Cloudflare keeps an existing DO
+ * instance pinned to the Worker version it was created with, so a plain
+ * deploy never reaches it (that is why freshly added routes 404 in
+ * production while every older route keeps working). Bumping the name creates
+ * a brand-new instance of the same class that runs the newest code — no
+ * migration, no downtime, and the old instance (which holds no data) can be
+ * deleted from the dashboard afterwards.
  */
 
 import { SafeBlogDO } from './app-do.js';
@@ -17,10 +25,16 @@ import { SafeBlogDO } from './app-do.js';
 // The DO class must be exported from the entry module.
 export { SafeBlogDO };
 
+// Bump this whenever a deploy adds/changes routes and the running DO is still
+// on an older version (v2 = the /api/chat/gifs release, v3 = GIF pagination
+// via the /api/chat/gifs?offset= cursor, v4 = 0ms in-DO SSE push + non-blocking FCM,
+// v5 = /api/chat/sync delta endpoint + clientMessageId idempotency).
+const DO_INSTANCE_NAME = 'safeblog-app-v5';
+
 export default {
   async fetch(request, env) {
-    const id = env.SAFEBLOG.idFromName('safeblog');
+    const id = env.SAFEBLOG.idFromName(DO_INSTANCE_NAME);
     const stub = env.SAFEBLOG.get(id);
     return stub.fetch(request);
-  },
+  }
 };

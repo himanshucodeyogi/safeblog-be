@@ -58,7 +58,7 @@ class SSEService extends EventEmitter {
    * Broadcast a new message to participants
    */
   broadcastNewMessage(message, participantIds = []) {
-    this.emit('new_message', message);
+    this.emit('new_message', message, participantIds);
 
     participantIds.forEach((participantId) => {
       const pidStr = participantId.toString();
@@ -78,7 +78,7 @@ class SSEService extends EventEmitter {
    * Broadcast a typing indicator event
    */
   broadcastTyping(typingEvent, participantIds = []) {
-    this.emit('typing', typingEvent);
+    this.emit('typing', typingEvent, participantIds);
 
     participantIds.forEach((participantId) => {
       const pidStr = participantId.toString();
@@ -98,7 +98,7 @@ class SSEService extends EventEmitter {
    * Broadcast a message read receipt
    */
   broadcastReadReceipt(readReceipt, participantIds = []) {
-    this.emit('message_read', readReceipt);
+    this.emit('message_read', readReceipt, participantIds);
 
     participantIds.forEach((participantId) => {
       const pidStr = participantId.toString();
@@ -117,7 +117,7 @@ class SSEService extends EventEmitter {
    * Broadcast an emoji reaction update
    */
   broadcastReaction(reactionData, participantIds = []) {
-    this.emit('message_reaction', reactionData);
+    this.emit('message_reaction', reactionData, participantIds);
 
     participantIds.forEach((participantId) => {
       const pidStr = participantId.toString();
@@ -126,6 +126,25 @@ class SSEService extends EventEmitter {
         for (const client of clientSet) {
           if (!client.chatId || client.chatId === reactionData.chatId.toString()) {
             this.sendEventToClient(client.res, 'message_reaction', reactionData);
+          }
+        }
+      }
+    });
+  }
+
+  /**
+   * Broadcast a message edit (text rewritten by its sender inside the
+   * 1-minute edit window).
+   */
+  broadcastMessageEdit(editData, participantIds = []) {
+    this.emit('message_edit', editData, participantIds);
+    participantIds.forEach((participantId) => {
+      const pidStr = participantId.toString();
+      if (this.clients.has(pidStr)) {
+        const clientSet = this.clients.get(pidStr);
+        for (const client of clientSet) {
+          if (!client.chatId || client.chatId === editData.chatId.toString()) {
+            this.sendEventToClient(client.res, 'message_edit', editData);
           }
         }
       }

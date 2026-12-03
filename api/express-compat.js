@@ -30,6 +30,18 @@ function buildReq(c) {
     body: null,
     originalUrl: url.pathname + url.search,
     user: c.get('user') || null,
+    waitUntil(promise) {
+      const p = Promise.resolve(promise).catch((err) => {
+        console.error('[waitUntil] background task error:', err?.message || err);
+      });
+      try {
+        if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+          c.executionCtx.waitUntil(p);
+        }
+      } catch (_) {
+        // No executionCtx (e.g. local unit tests) — promise still runs unawaited.
+      }
+    },
   };
   return req;
 }

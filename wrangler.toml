@@ -27,6 +27,17 @@ class_name = "SafeBlogDO"
 tag = "v1"
 new_sqlite_classes = ["SafeBlogDO"]
 
+# NOTE on "why new code needs a new DO name": Cloudflare keeps an
+# already-running Durable Object instance pinned to the Worker version it was
+# created with, so a plain `wrangler deploy` never reaches it (new routes
+# appear to 404 while every old route keeps working). The fix used here is in
+# api/worker.js: the instance is addressed by NAME, so bumping that name
+# creates a fresh instance that runs the newest code. No migration is needed,
+# and there is no downtime — traffic simply moves to the new instance.
+# The old instance holds no data (everything lives in MongoDB; it only keeps
+# the mongoose connection and SSE clients), so it can be deleted later from
+# the dashboard (Workers → Durable Objects) at any time.
+
 [observability]
 enabled = true
 

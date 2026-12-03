@@ -18,6 +18,7 @@ const jwt = require('jsonwebtoken');
 const { PrivateChat, Message } = require('../models');
 const ensureDatabase = require('./db-global.js');
 const { JWT_SECRET } = require('../middleware/auth');
+const sseService = require('../services/sseService');
 
 const encoder = new TextEncoder();
 
@@ -100,16 +101,56 @@ async function handleChatStream(request) {
   // Signature of the last typing state pushed per chat (change detection).
   const lastTypingSignature = new Map();
 
+  // Reaction state per message id (no "reactedAt" timestamp exists in the
+  // schema, so — like typing above — changes are detected by signature).
+  // `lastReactionChat` remembers the chatId of a message whose reactions were
+  // all removed, so it drops out of the query result but can still be told
+  // apart from "never had reactions".
+  const lastReactionSignature = new Map();
+  const lastReactionChat = new Map();
+
   let pingInterval = null;
   let syncInterval = null;
+  let hasPolledOnce = false;
+  let cleanedUp = false;
+
+  let onSameInstanceMessage = null;
+  let onSameInstanceReadReceipt = null;
+  let onSameInstanceTyping = null;
+  let onSameInstanceReaction = null;
+  let onSameInstanceMessageEdit = null;
+
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (pingInterval) clearInterval(pingInterval);
+    if (syncInterval) clearInterval(syncInterval);
+    if (onSameInstanceMessage) sseService.off('new_message', onSameInstanceMessage);
+    if (onSameInstanceReadReceipt) sseService.off('message_read', onSameInstanceReadReceipt);
+    if (onSameInstanceTyping) sseService.off('typing', onSameInstanceTyping);
+    if (onSameInstanceReaction) sseService.off('message_reaction', onSameInstanceReaction);
+    if (onSameInstanceMessageEdit) sseService.off('message_edit', onSameInstanceMessageEdit);
+  };
+
+  const matchesUserChat = (cid, participantIds) => {
+    if (
+      Array.isArray(participantIds) &&
+      participantIds.some((p) => p && p.toString() === userId)
+    ) {
+      userChatIds.add(cid);
+      return true;
+    }
+    return userChatIds.has(cid);
+  };
 
   const stream = new ReadableStream({
     async start(controller) {
       const send = (event, data) => {
+        if (cleanedUp) return;
         try {
           controller.enqueue(encoder.encode(sseFrame(event, data)));
         } catch (_) {
-          // stream closed — cleanup happens in cancel()
+          cleanup();
         }
       };
 
@@ -121,14 +162,111 @@ async function handleChatStream(request) {
         timestamp: new Date().toISOString(),
       });
 
+      // Instant 0ms in-memory push inside the single SafeBlogDO isolate:
+      // avoids waiting up to 1-2s for the MongoDB poll tick.
+      onSameInstanceMessage = (msg, participantIds) => {
+        if (!msg || !msg.chatId) return;
+        if (msg.senderId && msg.senderId.toString() === userId) return;
+        const cid = msg.chatId.toString();
+        if (!matchesUserChat(cid, participantIds)) return;
+        if (chatIdFilter && chatIdFilter !== cid) return;
+        const mid = msg._id ? msg._id.toString() : null;
+        if (!mid || sentIds.has(mid)) return;
+        rememberSent(mid);
+        send('new_message', msg);
+      };
+      sseService.on('new_message', onSameInstanceMessage);
+
+      onSameInstanceReadReceipt = (receipt, participantIds) => {
+        if (!receipt || !receipt.chatId || !receipt.readBy) return;
+        if (receipt.readBy.toString() === userId) return;
+        const cid = receipt.chatId.toString();
+        if (!matchesUserChat(cid, participantIds)) return;
+        if (chatIdFilter && chatIdFilter !== cid) return;
+        const ids = Array.isArray(receipt.messageIds)
+          ? receipt.messageIds.map((id) => id.toString())
+          : [];
+        if (ids.length === 0) return;
+        send('message_read', {
+          chatId: cid,
+          messageIds: ids,
+          timestamp: receipt.readAt || new Date().toISOString(),
+        });
+      };
+      sseService.on('message_read', onSameInstanceReadReceipt);
+
+      onSameInstanceTyping = (event, participantIds) => {
+        if (!event || !event.chatId || !event.userId) return;
+        if (event.userId.toString() === userId) return;
+        const cid = event.chatId.toString();
+        if (!matchesUserChat(cid, participantIds)) return;
+        if (chatIdFilter && chatIdFilter !== cid) return;
+        if (event.typing && event.until) {
+          lastTypingSignature.set(
+            cid,
+            `${event.userId.toString()}:${new Date(event.until).getTime()}`
+          );
+        } else {
+          lastTypingSignature.set(cid, '');
+        }
+        send('typing', {
+          chatId: cid,
+          userId: event.userId.toString(),
+          typing: !!event.typing,
+          until: event.until ? new Date(event.until).toISOString() : null,
+        });
+      };
+      sseService.on('typing', onSameInstanceTyping);
+
+      onSameInstanceReaction = (reactionData, participantIds) => {
+        if (!chatIdFilter || !reactionData || !reactionData.chatId || !reactionData.messageId) {
+          return;
+        }
+        const cid = reactionData.chatId.toString();
+        if (!matchesUserChat(cid, participantIds)) return;
+        if (chatIdFilter !== cid) return;
+        const mid = reactionData.messageId.toString();
+        const reactionList = reactionData.reactions || [];
+        const signature = reactionList
+          .map((r) => `${r.user ? r.user.toString() : ''}:${r.emoji || ''}`)
+          .sort()
+          .join(',');
+        lastReactionChat.set(mid, cid);
+        lastReactionSignature.set(mid, signature);
+        send('message_reaction', {
+          messageId: mid,
+          chatId: cid,
+          reactions: reactionList,
+        });
+      };
+      sseService.on('message_reaction', onSameInstanceReaction);
+
+      onSameInstanceMessageEdit = (edit, participantIds) => {
+        if (!edit || !edit.chatId || !edit.messageId) return;
+        const cid = edit.chatId.toString();
+        if (!matchesUserChat(cid, participantIds)) return;
+        if (chatIdFilter && chatIdFilter !== cid) return;
+        send('message_edit', {
+          messageId: edit.messageId.toString(),
+          chatId: cid,
+          text: edit.text || '',
+          isEdited: true,
+          editedAt: edit.editedAt || new Date().toISOString(),
+        });
+      };
+      sseService.on('message_edit', onSameInstanceMessageEdit);
+
       // Keep-alive ping every 20s (proxies/load balancers drop idle streams)
       pingInterval = setInterval(() => send('ping', { time: Date.now() }), 20000);
 
       syncInterval = setInterval(async () => {
-        if (isChecking) return;
+        if (isChecking || cleanedUp) return;
         isChecking = true;
         try {
           const now = new Date();
+          const querySince = hasPolledOnce
+            ? new Date(lastCheckedTime.getTime() - 2000)
+            : lastCheckedTime;
 
           // 1. This user's chats
           const queryChats = { participants: userId };
@@ -137,15 +275,19 @@ async function handleChatStream(request) {
           }
           const userChats = (await withTimeout(PrivateChat.find(queryChats).select('_id'), 4000, [])) || [];
           const chatIds = userChats.map((c) => c._id);
+          for (const cid of chatIds) {
+            userChatIds.add(cid.toString());
+          }
 
           if (chatIds.length > 0) {
-            // 2. New messages from others since last check
+            // 2. New messages from others since last check (safety net for
+            //    anything missed by the 0ms in-memory push; deduped by sentIds)
             const newMessages = (await withTimeout(Message.find({
               chatId: { $in: chatIds },
               senderId: { $ne: userId },
-              createdAt: { $gt: lastCheckedTime },
+              createdAt: { $gt: querySince },
             })
-              .populate('replyTo', 'text senderId')
+              .populate('replyTo', 'text senderId imageUrl messageType fileName fileMimeType voiceDuration')
               .sort({ createdAt: 1 }), 4000, [])) || [];
 
             for (const msg of newMessages) {
@@ -215,9 +357,91 @@ async function handleChatStream(request) {
                 send('typing', { chatId: cid, userId: null, typing: false, until: null });
               }
             }
+
+            // 5. Emoji reaction changes. The Express path pushed these via an
+            //    in-memory EventEmitter that never reaches a Workers stream,
+            //    so the reactions of the OPEN conversation are polled here
+            //    instead (only the conversation screen renders reactions, so
+            //    a global stream has nothing to update — see the chatIdFilter
+            //    guard below). Same signature/diff approach as typing.
+            if (chatIdFilter) {
+              const reactedMessages = (await withTimeout(Message.find({
+                chatId: { $in: chatIds },
+                'reactions.0': { $exists: true },
+              })
+                .sort({ timestamp: -1 })
+                .limit(30)
+                .select('_id chatId reactions')
+                .lean(), 4000, [])) || [];
+
+              const stillReacted = new Set();
+              for (const m of reactedMessages) {
+                const mid = m._id.toString();
+                stillReacted.add(mid);
+                const cid = m.chatId.toString();
+                lastReactionChat.set(mid, cid);
+                const reactionList = m.reactions || [];
+                const signature = reactionList
+                  .map((r) => `${r.user ? r.user.toString() : ''}:${r.emoji || ''}`)
+                  .sort()
+                  .join(',');
+
+                // The first poll of a fresh connection also emits: the client
+                // may have fetched the history a moment before connecting, and
+                // the event is idempotent (it replaces the reaction list), so
+                // re-pushing simply heals anything that changed in between.
+                if (lastReactionSignature.get(mid) === signature) continue;
+                lastReactionSignature.set(mid, signature);
+
+                send('message_reaction', {
+                  messageId: mid,
+                  chatId: cid,
+                  reactions: reactionList,
+                });
+              }
+
+              // Every reaction removed from a message we were tracking.
+              for (const [mid, signature] of lastReactionSignature.entries()) {
+                if (stillReacted.has(mid) || signature === '') continue;
+                lastReactionSignature.set(mid, '');
+                const cid = lastReactionChat.get(mid);
+                lastReactionChat.delete(mid);
+                if (cid) {
+                  send('message_reaction', {
+                    messageId: mid,
+                    chatId: cid,
+                    reactions: [],
+                  });
+                }
+              }
+            }
+
+            // 6. Message edits (the 1-minute edit window) — same reason as
+            //    reactions: the client that edited already shows the new text
+            //    optimistically, only the other participant is forwarded.
+            const editedMessages = (await withTimeout(Message.find({
+              chatId: { $in: chatIds },
+              senderId: { $ne: userId },
+              isEdited: true,
+              editedAt: { $gt: lastCheckedTime },
+            })
+              .select('_id chatId text isEdited editedAt'), 4000, [])) || [];
+
+            for (const m of editedMessages) {
+              if (!chatIdFilter || chatIdFilter === m.chatId.toString()) {
+                send('message_edit', {
+                  messageId: m._id.toString(),
+                  chatId: m.chatId.toString(),
+                  text: m.text || '',
+                  isEdited: true,
+                  editedAt: m.editedAt ? new Date(m.editedAt).toISOString() : now.toISOString(),
+                });
+              }
+            }
           }
 
           lastCheckedTime = now;
+          hasPolledOnce = true;
         } catch (err) {
           // Quietly log and continue — a transient DB error must not kill
           // the stream; the next tick retries.
@@ -229,8 +453,7 @@ async function handleChatStream(request) {
     },
 
     cancel() {
-      if (pingInterval) clearInterval(pingInterval);
-      if (syncInterval) clearInterval(syncInterval);
+      cleanup();
     },
   });
 

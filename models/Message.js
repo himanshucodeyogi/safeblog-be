@@ -76,11 +76,21 @@ const MessageSchema = new mongoose.Schema(
       ref: 'Message',
       default: null,
     },
-    // Message type: text, image, voice note, file/document
+    // Message type: text, image, voice note, file/document, animated gif
     messageType: {
       type: String,
-      enum: ['text', 'image', 'voice', 'file', 'system'],
+      enum: ['text', 'image', 'voice', 'file', 'system', 'gif'],
       default: 'text',
+    },
+    // Edit support: a message may be rewritten by its sender inside a short
+    // window (1 minute) after it was sent — see chatController.editMessage.
+    isEdited: {
+      type: Boolean,
+      default: false,
+    },
+    editedAt: {
+      type: Date,
+      default: null,
     },
     // Voice note duration in seconds
     voiceDuration: {
@@ -102,6 +112,12 @@ const MessageSchema = new mongoose.Schema(
       type: Date,
       default: null,
       index: true,
+    },
+    // Client-generated idempotency key so multi-server failover retries never
+    // create duplicate messages.
+    clientMessageId: {
+      type: String,
+      default: null,
     },
     // Emoji reactions (Matches the heart reaction emoji on chat bubbles in UI screenshots)
     reactions: [MessageReactionSchema],
@@ -126,10 +142,18 @@ MessageSchema.pre('validate', function (next) {
   next();
 });
 
-// Compound indexes for fetching chat history and polling unread messages
+// Compound indexes for fetching chat history, delta sync, and polling unread messages
 MessageSchema.index({ chatId: 1, timestamp: -1 });
+MessageSchema.index({ chatId: 1, updatedAt: 1 });
 MessageSchema.index({ chatId: 1, isRead: 1 });
 MessageSchema.index({ senderId: 1, timestamp: -1 });
+MessageSchema.index(
+  { chatId: 1, senderId: 1, clientMessageId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMessageId: { $type: 'string' } },
+  }
+);
 
 module.exports =
   mongoose.models.Message || mongoose.model('Message', MessageSchema);

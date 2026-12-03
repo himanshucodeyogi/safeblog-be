@@ -22,7 +22,16 @@ const DecoyBlogSchema = new mongoose.Schema(
     mood: {
       type: String,
       enum: {
-        values: ['Happy', 'Reflective', 'Anxious', 'Sad', 'Calm', 'Grateful'],
+        values: [
+          'Happy',
+          'Reflective',
+          'Anxious',
+          'Sad',
+          'Calm',
+          'Grateful',
+          'Funny',
+          'Motivated',
+        ],
         message: '{VALUE} is not a valid mood tag',
       },
       default: 'Reflective',

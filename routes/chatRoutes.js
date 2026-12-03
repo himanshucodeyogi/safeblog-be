@@ -22,7 +22,11 @@ router.get('/stream', chatController.streamChatSSE);
 // User Discovery in Secret App
 router.get('/users/search', chatController.searchUsers);
 
-// Conversations
+// Real GIF search (Giphy/Tenor proxy; see services/gifService.js)
+router.get('/gifs', chatController.getGifs);
+
+// Conversations & unified delta sync
+router.get('/sync', chatController.syncDelta);
 router.get('/conversations', chatController.getConversations);
 router.post('/conversations', chatController.getOrCreateConversation);
 
@@ -35,11 +39,14 @@ router.patch('/conversations/:chatId/archive', chatController.toggleArchive);
 router.patch('/conversations/:chatId/pin', chatController.togglePinChat);
 router.patch('/conversations/:chatId/pin-message', chatController.togglePinMessage);
 router.patch('/conversations/:chatId/timer', chatController.setSelfDestructTimer);
+// Telegram-style LOCAL contact customization (custom name / emoji / color per chat)
+router.put('/conversations/:chatId/contact-profile', chatController.updateContactProfile);
 router.get('/conversations/:chatId/messages', chatController.getMessages);
 
 // Messages
 router.post('/messages', chatController.sendMessage);
 router.delete('/messages/:messageId', chatController.deleteMessage);
+router.put('/messages/:messageId', chatController.editMessage);
 router.patch('/messages/read', chatController.markAsRead);
 router.post('/messages/:messageId/react', chatController.addReaction);
 

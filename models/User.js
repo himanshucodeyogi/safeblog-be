@@ -41,6 +41,21 @@ const UserSchema = new mongoose.Schema(
       maxlength: [200, 'Bio cannot exceed 200 characters'],
       default: '',
     },
+    // Telegram-style profile customization (visible to everyone you chat with)
+    // profileColor: one of the PROFILE_COLOR_KEYS palette (avatar gradient).
+    profileColor: {
+      type: String,
+      trim: true,
+      default: '',
+      enum: ['', 'coral', 'amber', 'violet', 'emerald', 'cyan', 'sky', 'rose', 'teal'],
+    },
+    // Emoji status shown next to your name in chat lists / headers.
+    emojiStatus: {
+      type: String,
+      trim: true,
+      maxlength: [4, 'Emoji status is too long'],
+      default: '',
+    },
     // Decoy Blog Lock Screen PIN (e.g. "1234")
     blogPinHash: {
       type: String,

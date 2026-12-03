@@ -41,6 +41,6 @@ export class SafeBlogDO extends DurableObject {
       console.error('[SafeBlogDO] DB connect failed:', err.message);
     }
 
-    return honoApp.fetch(request);
+    return honoApp.fetch(request, this.env, this.ctx);
   }
 }

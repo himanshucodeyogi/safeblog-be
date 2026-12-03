@@ -112,7 +112,7 @@ blog app/
 
 ### 3. Decoy Safe Blog (Screenshots 1–10)
 - **Today Tab:** Daily prompt card, *"Share Publicly"* vs *"Just Me"*, streak dots (`M T W T F S S`), habit reminder.
-- **Explore Tab:** Community stories, mood filters (`All`, `Happy`, `Reflective`, `Anxious`, `Sad`), tabs (`For You`, `Following`).
+- **Explore Tab:** Community stories, mood filters (`All`, `Happy`, `Funny`, `Motivated`, `Reflective`, `Calm`, `Grateful`, `Anxious`, `Sad`), tabs (`For You`, `Following`).
 - **Editor:** Character counter (`0 / 30,000`), mood selector chips, *"Save Draft"* and *"Save Entry"* buttons.
 - **Calendar Tab:** Month grid, month review statistics (day streak, days active, entries), daily entry logs.
 - **Profile Tab:** Initials avatar (`KC`), handle, bio, follower counters, share link, and sub-tabs (`Posts`, `Saved`, `Drafts`).
@@ -122,9 +122,37 @@ blog app/
 - **Conversation Screen:** Real-time messages with SSE, reply quote boxes, heart emoji reactions (`❤️`), read receipt double ticks (green ticks for light, blue ticks for dark).
 - **User Discovery:** Search users by exact username or email.
 
+### 5. Telegram-Style Profile Customization
+Two levels of customization, both wired end-to-end (Express + Cloudflare Worker + Flutter):
+
+**A. Own profile (global — everyone you chat with sees it):**
+- Drawer (chat home) → **Edit Profile**: profile photo (gallery/camera, compressed to a square base64 JPEG), **username (@handle)**, display name, bio, profile color (8 Telegram gradient palettes), emoji status (24 presets), and a **Change PINs** entry.
+- `PUT /api/auth/profile` — updates `username` (unique, 3-30 chars, letters/numbers/underscores; 409 if taken), `displayName`, `bio`, `avatarUrl`, `profileColor`, `emojiStatus`.
+- `PUT /api/auth/pins` — change the dual PINs: verifies the current Safe PIN, accepts new Blog/Safe PINs (each optional, exactly 4 digits), and rejects identical blog+safe pairs that would break stealth routing.
+- Applies everywhere: chat list rows, conversation app bars, user search results, in-app notification banners. The username is also a lock-screen login identifier (stored session is refreshed on save, so the PIN pad prefills the new handle).
+
+**B. Local contact customization (viewer-only — the contact's real profile is never modified):**
+- Conversation app bar (tap the contact) or long-press a chat → **Customize Contact**: custom name, emoji status and avatar color for that chat, plus **Reset**.
+- `PUT /api/chat/conversations/:chatId/contact-profile` (with `{ reset: true }` to clear) stores per-viewer overrides in `PrivateChat.contactOverrides`; `GET /api/chat/conversations` returns the effective contact view (custom name/initials/emoji/color) per viewer, alongside the contact's real profile fields (`realDisplayName`, `realEmojiStatus`, `realProfileColor`).
+
+Smoke test (both levels + non-participant rejection):
+```bash
+npm run test:profile
+```
+
 ---
 
 ## Running the Project
+
+### Seeding Dummy Blogs (Explore Feed)
+Populates the Explore feed with dummy public stories across every mood — funny, business, life-meaningful, motivation, healing & happy — written by 4 dummy authors. Idempotent (re-running skips blogs that already exist):
+```bash
+npm run seed        # base seed (users, chat, sample blogs)
+npm run seed:blogs  # 27 dummy stories across all moods
+```
+
+### Ghost Notifications
+Every incoming message triggers a **fresh, unique** disguised blog notification. The stealth engine pool (`services/fcmService.js`) holds 52 blog-style prompts spanning all moods, and each send picks a random prompt that is never the same as the immediately previous one.
 
 ### Running Backend Tests
 ```bash

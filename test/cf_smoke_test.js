@@ -102,12 +102,24 @@ function check(name, ok, detail = '') {
   const walled = await fetch(`${BASE}/api/chat/conversations`, { headers: H(decoyToken) });
   check('SECRET-mode wall blocks decoy token', walled.status === 403);
 
-  // ---- 5. messages + typing ----
+  // ---- 5. messages + typing + sync + idempotency ----
+  const clientMsgId = `smoke_cmsg_${ts}`;
   const sendRes = await fetch(`${BASE}/api/chat/messages`, {
     method: 'POST', headers: H(tB),
-    body: JSON.stringify({ chatId, text: 'smoke test message' }),
+    body: JSON.stringify({ chatId, text: 'smoke test message', clientMessageId: clientMsgId }),
   });
   check('POST /api/chat/messages', sendRes.status === 201);
+
+  const dupRes = await j(await fetch(`${BASE}/api/chat/messages`, {
+    method: 'POST', headers: H(tB),
+    body: JSON.stringify({ chatId, text: 'smoke test message', clientMessageId: clientMsgId }),
+  }));
+  check('POST /api/chat/messages clientMessageId deduplication', dupRes.deduplicated === true);
+
+  const syncRes = await j(await fetch(`${BASE}/api/chat/sync?since=${encodeURIComponent(new Date(Date.now() - 60000).toISOString())}`, {
+    headers: H(tA),
+  }));
+  check('GET /api/chat/sync returns delta messages & serverTime', syncRes.success === true && Array.isArray(syncRes.messages) && syncRes.messages.length >= 1 && !!syncRes.serverTime);
 
   const msgs = await j(await fetch(`${BASE}/api/chat/conversations/${chatId}/messages`, { headers: H(tA) }));
   check('GET messages', Array.isArray(msgs.messages) && msgs.messages.length === 1);

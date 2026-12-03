@@ -75,6 +75,27 @@ const PrivateChatSchema = new mongoose.Schema(
       ref: 'Message',
       default: null,
     },
+    // Telegram-style LOCAL contact customization: each participant can rename
+    // the OTHER participant (and set their emoji status / avatar color) in a
+    // way only they can see. The real profile is never modified.
+    // Keyed by the viewer's userId — one entry per participant.
+    contactOverrides: [
+      {
+        userId: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+          required: true,
+        },
+        displayName: { type: String, trim: true, maxlength: 64, default: '' },
+        emojiStatus: { type: String, trim: true, maxlength: 4, default: '' },
+        profileColor: {
+          type: String,
+          trim: true,
+          default: '',
+          enum: ['', 'coral', 'amber', 'violet', 'emerald', 'cyan', 'sky', 'rose', 'teal'],
+        },
+      },
+    ],
     // Self-destruct timer in seconds (0 = off, 30, 300, 3600, 86400)
     selfDestructTimer: {
       type: Number,
@@ -86,6 +107,18 @@ const PrivateChatSchema = new mongoose.Schema(
       default: 'all',
       trim: true,
     },
+    // Sync tombstones so local-first mobile caches stay consistent when
+    // messages are deleted or chat history is cleared.
+    historyClearedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedMessages: [
+      {
+        messageId: { type: String, required: true },
+        deletedAt: { type: Date, default: Date.now },
+      },
+    ],
   },
   {
     timestamps: true,

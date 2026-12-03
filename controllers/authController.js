@@ -45,6 +45,11 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
     });
 }
 
+// Telegram-style profile palette (must stay in sync with the Flutter app).
+const PROFILE_COLOR_KEYS = [
+  'coral', 'amber', 'violet', 'emerald', 'cyan', 'sky', 'rose', 'teal',
+];
+
 const publicUser = (user) => ({
   id: user._id,
   email: user.email,
@@ -52,6 +57,8 @@ const publicUser = (user) => ({
   displayName: user.displayName,
   avatarUrl: user.avatarUrl || '',
   bio: user.bio || '',
+  profileColor: user.profileColor || '',
+  emojiStatus: user.emojiStatus || '',
 });
 
 const normalizePin = (pin) => (pin === undefined || pin === null ? '' : String(pin).trim());
@@ -524,6 +531,8 @@ exports.getMe = async (req, res) => {
         displayName: user.displayName,
         avatarUrl: user.avatarUrl,
         bio: user.bio,
+        profileColor: user.profileColor || '',
+        emojiStatus: user.emojiStatus || '',
         streakCount: user.streakCount,
         followersCount: user.followersCount,
         followingCount: user.followingCount,
@@ -536,12 +545,117 @@ exports.getMe = async (req, res) => {
 };
 
 /**
+ * Update own profile (Telegram-style "Edit Profile")
+ * PUT /api/auth/profile
+ * Body (all optional, only provided fields change):
+ *   { username, displayName, bio, avatarUrl, profileColor, emojiStatus }
+ * Changes are global — everyone you chat with sees the updated name, photo,
+ * color and emoji status in chat lists and conversation headers.
+ * `username` must be unique (3-30 chars, letters/numbers/underscores) and is
+ * also one of the two login identifiers (email or username) for the PIN gate.
+ */
+exports.updateProfile = async (req, res) => {
+  try {
+    const { username, displayName, bio, avatarUrl, profileColor, emojiStatus } = req.body || {};
+
+    const user = await User.findById(req.user.userId);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    if (username !== undefined) {
+      const normalizedUsername = String(username).trim().toLowerCase();
+      if (!isValidUsername(normalizedUsername)) {
+        return res.status(400).json({
+          error: 'Username must be 3-30 characters and can only contain letters, numbers, and underscores',
+        });
+      }
+      if (normalizedUsername !== user.username) {
+        const taken = await User.findOne({ username: normalizedUsername }).select('_id');
+        if (taken) {
+          return res.status(409).json({ error: 'Username is already taken' });
+        }
+        user.username = normalizedUsername;
+      }
+    }
+
+    if (displayName !== undefined) {
+      const name = String(displayName).trim();
+      if (name.length > 64) {
+        return res.status(400).json({ error: 'Name cannot exceed 64 characters' });
+      }
+      user.displayName = name;
+    }
+
+    if (bio !== undefined) {
+      const cleanBio = String(bio).trim();
+      if (cleanBio.length > 200) {
+        return res.status(400).json({ error: 'Bio cannot exceed 200 characters' });
+      }
+      user.bio = cleanBio;
+    }
+
+    if (avatarUrl !== undefined) {
+      const photo = String(avatarUrl).trim();
+      // Photos travel as base64 data URLs inside JSON — cap the payload so a
+      // malicious/garbage request cannot blow up the request body.
+      if (photo.length > 2 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Profile photo is too large (max ~1.5 MB)' });
+      }
+      user.avatarUrl = photo;
+    }
+
+    if (profileColor !== undefined) {
+      const color = String(profileColor).trim();
+      if (color && !PROFILE_COLOR_KEYS.includes(color)) {
+        return res.status(400).json({ error: 'Invalid profile color' });
+      }
+      user.profileColor = color;
+    }
+
+    if (emojiStatus !== undefined) {
+      const emoji = String(emojiStatus).trim();
+      if ([...emoji].length > 4) {
+        return res.status(400).json({ error: 'Emoji status is too long' });
+      }
+      user.emojiStatus = emoji;
+    }
+
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully',
+      user: publicUser(user),
+    });
+  } catch (error) {
+    console.error('[AuthController.updateProfile] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
  * Update user PINs (requires authentication in SECRET mode for security)
  * PUT /api/auth/pins
+ * Body: { currentSafePin, newBlogPin?, newSafePin? }
+ * Both new PINs are optional, but any provided one must be exactly 4 digits,
+ * and the Blog PIN and Safe PIN must stay different — the dual-PIN stealth
+ * routing depends on them resolving to different modes.
  */
 exports.updatePins = async (req, res) => {
   try {
-    const { currentSafePin, newBlogPin, newSafePin } = req.body;
+    const { currentSafePin, newBlogPin, newSafePin } = req.body || {};
+
+    if (!currentSafePin || !isValidPin(currentSafePin)) {
+      return res.status(400).json({ error: 'Current Safe PIN must be exactly 4 digits' });
+    }
+
+    if (newBlogPin !== undefined && !isValidPin(newBlogPin)) {
+      return res.status(400).json({ error: 'New Blog PIN must be exactly 4 digits' });
+    }
+    if (newSafePin !== undefined && !isValidPin(newSafePin)) {
+      return res.status(400).json({ error: 'New Safe PIN must be exactly 4 digits' });
+    }
 
     const user = await User.findById(req.user.userId).select('+safePinHash +blogPinHash');
     if (!user) {
@@ -553,18 +667,45 @@ exports.updatePins = async (req, res) => {
       return res.status(401).json({ error: 'Current Safe PIN is incorrect' });
     }
 
-    if (newBlogPin) {
-      user.blogPinHash = await User.hashPin(newBlogPin);
+    const nextBlogPin = newBlogPin !== undefined ? normalizePin(newBlogPin) : null;
+    const nextSafePin = newSafePin !== undefined ? normalizePin(newSafePin) : null;
+
+    // The two PINs must never collide — one opens the decoy blog, the other
+    // the private chat. Keep whatever is not being changed in the comparison.
+    if (nextBlogPin && nextSafePin && nextBlogPin === nextSafePin) {
+      return res.status(400).json({
+        error: 'Blog PIN and Safe PIN must be different for stealth routing to function',
+      });
     }
-    if (newSafePin) {
-      user.safePinHash = await User.hashPin(newSafePin);
+    if (nextBlogPin && !nextSafePin && nextBlogPin === normalizePin(currentSafePin)) {
+      return res.status(400).json({
+        error: 'New Blog PIN must be different from your Safe PIN',
+      });
+    }
+    if (nextSafePin && !nextBlogPin && nextSafePin === normalizePin(currentSafePin)) {
+      return res.status(400).json({
+        error: 'New Safe PIN must be different from your current Safe PIN',
+      });
+    }
+
+    if (nextBlogPin) {
+      user.blogPinHash = await User.hashPin(nextBlogPin);
+    }
+    if (nextSafePin) {
+      user.safePinHash = await User.hashPin(nextSafePin);
     }
 
     await user.save();
 
+    const changed = [];
+    if (nextBlogPin) changed.push('Blog');
+    if (nextSafePin) changed.push('Safe');
+
     res.status(200).json({
       success: true,
-      message: 'PINs updated successfully',
+      message: changed.length
+        ? `${changed.join(' & ')} PIN updated successfully`
+        : 'No PIN changes requested',
     });
   } catch (error) {
     res.status(500).json({ error: error.message });

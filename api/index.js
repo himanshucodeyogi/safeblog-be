@@ -17,8 +17,11 @@ app.use(
     allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Requested-With'],
   })
 );
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// Generous body limits: file/video attachments travel as base64 data URIs
+// inline in the message payload (10 MB raw -> ~14 MB encoded), which must
+// stay under MongoDB's 16 MB per-document limit.
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // Middleware to ensure DB connection before handling requests
 app.use(async (req, res, next) => {

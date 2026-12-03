@@ -2,6 +2,85 @@ const mongoose = require('mongoose');
 const { PrivateChat, Message, User } = require('../models');
 const sseService = require('../services/sseService');
 const fcmService = require('../services/fcmService');
+const gifService = require('../services/gifService');
+
+// Telegram-style profile palette (must stay in sync with the Flutter app).
+const PROFILE_COLOR_KEYS = [
+  'coral', 'amber', 'violet', 'emerald', 'cyan', 'sky', 'rose', 'teal',
+];
+
+const USER_PUBLIC_FIELDS =
+  'username displayName avatarUrl bio profileColor emojiStatus lastActiveDate';
+
+const REPLY_POPULATE_FIELDS =
+  'text senderId imageUrl messageType fileName fileMimeType voiceDuration';
+
+/**
+ * Telegram-style LOCAL contact customization lookup: the override THIS viewer
+ * (userId) set for the other participant. Returns null when untouched.
+ */
+function contactOverrideFor(chat, userId) {
+  if (!chat || !chat.contactOverrides) return null;
+  const found = chat.contactOverrides.find(
+    (o) => o.userId && o.userId.toString() === userId.toString()
+  );
+  return found || null;
+}
+
+/**
+ * Build the contact payload for a conversation AS SEEN BY [userId]:
+ * - real profile fields (name, photo, bio, emoji status, color)
+ * - effective name/initials/emoji/color after applying the viewer's local
+ *   customization (custom name, emoji status, avatar color)
+ * - custom* fields so the app can show/reset the current local override
+ */
+function buildContactView(chat, userId) {
+  const otherParticipant =
+    chat.participants.find(
+      (p) => p._id.toString() !== userId.toString()
+    ) || chat.participants[0];
+
+  const override = contactOverrideFor(chat, userId);
+
+  const realName =
+    otherParticipant?.displayName ||
+    otherParticipant?.username ||
+    'Safe User';
+  const effectiveName =
+    (override?.displayName && override.displayName.trim()) || realName;
+
+  return {
+    id: otherParticipant?._id,
+    username: otherParticipant?.username || 'Unknown',
+    displayName: effectiveName,
+    initials: effectiveName.substring(0, 2).toUpperCase(),
+    avatarUrl: otherParticipant?.avatarUrl || '',
+    bio: otherParticipant?.bio || '',
+    // Effective (what the viewer sees) Telegram-style customization.
+    // An unset/empty custom value falls back to the contact's real value,
+    // so renaming a contact keeps their real emoji status and color.
+    emojiStatus:
+      (override?.emojiStatus && override.emojiStatus.trim()) ||
+      otherParticipant?.emojiStatus ||
+      '',
+    profileColor:
+      override?.profileColor || otherParticipant?.profileColor || '',
+    // Real profile of the contact (what everyone else sees)
+    realDisplayName: realName,
+    realEmojiStatus: otherParticipant?.emojiStatus || '',
+    realProfileColor: otherParticipant?.profileColor || '',
+    // Local-only override the viewer set for this contact
+    customName: override?.displayName || '',
+    customEmojiStatus: override?.emojiStatus || '',
+    customProfileColor: override?.profileColor || '',
+    // Presence: heartbeat endpoint refreshes lastActiveDate every ~30s.
+    // Online = active within the last 90 seconds.
+    lastSeen: otherParticipant?.lastActiveDate || null,
+    isOnline: otherParticipant?.lastActiveDate
+      ? Date.now() - new Date(otherParticipant.lastActiveDate).getTime() < 90000
+      : false,
+  };
+}
 
 /**
  * User Discovery in Secret Interface (PRD Section 2)
@@ -28,7 +107,7 @@ exports.searchUsers = async (req, res) => {
         { username: { $regex: '^' + cleanQuery, $options: 'i' } },
       ],
     })
-      .select('_id username displayName avatarUrl')
+      .select('_id username displayName avatarUrl profileColor emojiStatus')
       .limit(20);
 
     res.status(200).json({ success: true, count: users.length, users });
@@ -37,6 +116,66 @@ exports.searchUsers = async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 };
+
+function formatConversationForUser(chat, userId) {
+  // unreadCounts is a Map field. With .lean() it arrives as a plain
+  // object instead of a Map — support both shapes.
+  const unreadCount = chat.unreadCounts
+    ? (chat.unreadCounts.get
+        ? chat.unreadCounts.get(userId.toString()) || 0
+        : chat.unreadCounts[userId.toString()] || 0)
+    : 0;
+
+  const isMuted =
+    chat.mutedBy &&
+    chat.mutedBy.some((m) => m.toString() === userId.toString());
+  const isPinned =
+    chat.pinnedBy &&
+    chat.pinnedBy.some((p) => p.toString() === userId.toString());
+  const isArchived =
+    chat.archivedBy &&
+    chat.archivedBy.some((p) => p.toString() === userId.toString());
+
+  // Live typing flag (only while TTL unexpired and set by the OTHER user)
+  // so the chat list can show "typing..." cross-instance, without SSE.
+  const otherTypingUntil =
+    chat.typingBy &&
+    chat.typingUntil &&
+    chat.typingUntil > new Date() &&
+    chat.typingBy.toString() !== userId.toString()
+      ? chat.typingUntil
+      : null;
+
+  return {
+    id: chat._id,
+    contact: buildContactView(chat, userId),
+    lastMessage: {
+      id: chat.lastMessage?._id || null,
+      preview: chat.lastMessagePreview || chat.lastMessage?.text || '',
+      timestamp: chat.lastMessageAt,
+      isOutgoing: chat.lastMessageSender?.toString() === userId.toString(),
+      isRead: chat.lastMessage?.isRead || false,
+    },
+    unreadCount,
+    isMuted,
+    isPinned: !!isPinned,
+    isArchived: !!isArchived,
+    contactIsTyping: !!otherTypingUntil,
+    contactTypingUntil: otherTypingUntil || null,
+    selfDestructTimer: chat.selfDestructTimer || 0,
+    folder: chat.folder,
+    updatedAt: chat.updatedAt,
+  };
+}
+
+function getConfiguredBackendNodes() {
+  const raw = process.env.BACKEND_NODES || '';
+  if (!raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter((s) => /^https?:\/\//i.test(s));
+}
 
 /**
  * Get Telegram-Style Conversations List (Screenshots 11 & 13)
@@ -62,7 +201,7 @@ exports.getConversations = async (req, res) => {
     }
 
     const chats = await PrivateChat.find(query)
-      .populate('participants', 'username displayName avatarUrl lastActiveDate')
+      .populate('participants', USER_PUBLIC_FIELDS)
       // Fetch only preview-relevant fields for lastMessage. fileUrl/imageUrl
       // can hold multi-MB base64 payloads that the chat list never renders —
       // sending them made the list response huge (slow to load on mobile).
@@ -88,72 +227,7 @@ exports.getConversations = async (req, res) => {
     });
 
     // Format chat list for Telegram-style UI
-    const formattedChats = chats.map((chat) => {
-      const otherParticipant = chat.participants.find(
-        (p) => p._id.toString() !== userId.toString()
-      ) || chat.participants[0];
-
-      // unreadCounts is a Map field. With .lean() it arrives as a plain
-      // object instead of a Map — support both shapes.
-      const unreadCount = chat.unreadCounts
-        ? (chat.unreadCounts.get
-            ? chat.unreadCounts.get(userId.toString()) || 0
-            : chat.unreadCounts[userId.toString()] || 0)
-        : 0;
-
-      const isMuted =
-        chat.mutedBy &&
-        chat.mutedBy.some((m) => m.toString() === userId.toString());
-      const isPinned = chat.pinnedBy && chat.pinnedBy.some((p) => p.toString() === userId.toString());
-      const isArchived = chat.archivedBy && chat.archivedBy.some((p) => p.toString() === userId.toString());
-
-      // Live typing flag (only while TTL unexpired and set by the OTHER user)
-      // so the chat list can show "typing..." cross-instance, without SSE.
-      const otherTypingUntil =
-        chat.typingBy &&
-        chat.typingUntil &&
-        chat.typingUntil > new Date() &&
-        chat.typingBy.toString() !== userId.toString()
-          ? chat.typingUntil
-          : null;
-
-      return {
-        id: chat._id,
-        contact: {
-          id: otherParticipant?._id,
-          username: otherParticipant?.username || 'Unknown',
-          displayName: otherParticipant?.displayName || otherParticipant?.username || 'Safe User',
-          avatarUrl: otherParticipant?.avatarUrl || '',
-          initials: (
-            (otherParticipant?.displayName || otherParticipant?.username || 'SU')
-              .substring(0, 2)
-              .toUpperCase()
-          ),
-          // Presence: heartbeat endpoint refreshes lastActiveDate every ~30s.
-          // Online = active within the last 90 seconds.
-          lastSeen: otherParticipant?.lastActiveDate || null,
-          isOnline: otherParticipant?.lastActiveDate
-            ? Date.now() - new Date(otherParticipant.lastActiveDate).getTime() < 90000
-            : false,
-        },
-        lastMessage: {
-          id: chat.lastMessage?._id || null,
-          preview: chat.lastMessagePreview || chat.lastMessage?.text || '',
-          timestamp: chat.lastMessageAt,
-          isOutgoing: chat.lastMessageSender?.toString() === userId.toString(),
-          isRead: chat.lastMessage?.isRead || false,
-        },
-        unreadCount,
-        isMuted,
-        isPinned: !!isPinned,
-        isArchived: !!isArchived,
-        contactIsTyping: !!otherTypingUntil,
-        contactTypingUntil: otherTypingUntil || null,
-        selfDestructTimer: chat.selfDestructTimer || 0,
-        folder: chat.folder,
-        updatedAt: chat.updatedAt,
-      };
-    });
+    const formattedChats = chats.map((chat) => formatConversationForUser(chat, userId));
 
     res.status(200).json({
       success: true,
@@ -163,6 +237,119 @@ exports.getConversations = async (req, res) => {
     });
   } catch (error) {
     console.error('[ChatController.getConversations] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Unified Delta Sync for Local-First Mobile Storage & Notification-Triggered Fetch
+ * GET /api/chat/sync?since=<ISO>&chatId=<optional>&limit=<optional>
+ *
+ * Returns in ONE lightweight round-trip:
+ *  - conversations (active + archived metadata, no base64 blobs)
+ *  - messages created or updated (read receipts, edits, reactions) since `since`
+ *  - clearedChats & deletedMessages tombstones since `since`
+ *  - serverTime cursor for the next delta sync
+ *  - optional `nodes` list if BACKEND_NODES is configured
+ */
+exports.syncDelta = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { since, chatId, limit = 200 } = req.query;
+    const parsedLimit = Math.min(Math.max(Number(limit) || 200, 1), 500);
+    const now = new Date();
+
+    const chatQuery = { participants: userId };
+    if (chatId && mongoose.Types.ObjectId.isValid(chatId)) {
+      chatQuery._id = chatId;
+    }
+
+    const chats = await PrivateChat.find(chatQuery)
+      .populate('participants', USER_PUBLIC_FIELDS)
+      .populate(
+        'lastMessage',
+        'text senderId isRead messageType fileName fileSize timestamp'
+      )
+      .sort({ lastMessageAt: -1 })
+      .lean();
+
+    chats.sort((a, b) => {
+      const aPinned = a.pinnedBy && a.pinnedBy.some((p) => p.toString() === userId.toString());
+      const bPinned = b.pinnedBy && b.pinnedBy.some((p) => p.toString() === userId.toString());
+      if (aPinned && !bPinned) return -1;
+      if (!aPinned && bPinned) return 1;
+      return new Date(b.lastMessageAt) - new Date(a.lastMessageAt);
+    });
+
+    const chatIds = chats.map((c) => c._id);
+    const formattedChats = chats.map((chat) => formatConversationForUser(chat, userId));
+    const archivedCount = formattedChats.filter((c) => c.isArchived).length;
+
+    let messages = [];
+    const clearedChats = [];
+    const deletedMessages = [];
+
+    const sinceDate = since ? new Date(since) : null;
+    const hasValidSince = sinceDate && !Number.isNaN(sinceDate.getTime());
+
+    if (chatIds.length > 0) {
+      // Purge expired self-destructing messages across user's chats
+      await Message.deleteMany({
+        chatId: { $in: chatIds },
+        expiresAt: { $ne: null, $lt: now },
+      });
+
+      if (hasValidSince) {
+        // 1s overlap prevents missing writes that occurred in the same millisecond
+        // as the previous serverTime cursor; client upserts idempotently by _id.
+        const querySince = new Date(sinceDate.getTime() - 1000);
+
+        messages = await Message.find({
+          chatId: { $in: chatIds },
+          $or: [
+            { updatedAt: { $gt: querySince } },
+            { timestamp: { $gt: querySince } },
+          ],
+        })
+          .populate('replyTo', REPLY_POPULATE_FIELDS)
+          .sort({ timestamp: 1 })
+          .limit(parsedLimit)
+          .lean();
+
+        for (const chat of chats) {
+          if (chat.historyClearedAt && new Date(chat.historyClearedAt) > querySince) {
+            clearedChats.push({
+              chatId: chat._id.toString(),
+              clearedAt: new Date(chat.historyClearedAt).toISOString(),
+            });
+          }
+          if (Array.isArray(chat.deletedMessages)) {
+            for (const d of chat.deletedMessages) {
+              if (d && d.messageId && d.deletedAt && new Date(d.deletedAt) > querySince) {
+                deletedMessages.push({
+                  chatId: chat._id.toString(),
+                  messageId: d.messageId.toString(),
+                  deletedAt: new Date(d.deletedAt).toISOString(),
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    res.status(200).json({
+      success: true,
+      serverTime: now.toISOString(),
+      archivedCount,
+      conversations: formattedChats,
+      messages,
+      clearedChats,
+      deletedMessages,
+      nodes: getConfiguredBackendNodes(),
+    });
+  } catch (error) {
+    console.error('[ChatController.syncDelta] Error:', error);
     res.status(500).json({ error: error.message });
   }
 };
@@ -259,19 +446,106 @@ exports.getOrCreateConversation = async (req, res) => {
     // Check if conversation already exists between these 2 users
     let chat = await PrivateChat.findOne({
       participants: { $all: [currentUserId, recipientId], $size: 2 },
-    }).populate('participants', 'username displayName avatarUrl');
+    }).populate('participants', USER_PUBLIC_FIELDS);
 
     if (!chat) {
       chat = await PrivateChat.create({
         participants: [currentUserId, recipientId],
         unreadCounts: new Map(),
       });
-      chat = await chat.populate('participants', 'username displayName avatarUrl');
+      chat = await chat.populate('participants', USER_PUBLIC_FIELDS);
     }
 
     res.status(200).json({ success: true, conversation: chat });
   } catch (error) {
     console.error('[ChatController.getOrCreateConversation] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Telegram-style LOCAL contact customization for one conversation
+ * PUT /api/chat/conversations/:chatId/contact-profile
+ * Body (all optional; only provided fields change):
+ *   { displayName, emojiStatus, profileColor }  — local-only overrides
+ *   { reset: true }                             — clear all overrides
+ * The contact's REAL profile is never touched — only this viewer sees the
+ * custom name / emoji / color. Returns the effective contact view.
+ */
+exports.updateContactProfile = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const userId = req.user.userId;
+
+    const chat = await PrivateChat.findById(chatId).populate(
+      'participants',
+      USER_PUBLIC_FIELDS
+    );
+    if (!chat) {
+      return res.status(404).json({ error: 'Conversation not found' });
+    }
+
+    const isParticipant = chat.participants.some(
+      (p) => p._id.toString() === userId.toString()
+    );
+    if (!isParticipant) {
+      return res.status(403).json({ error: 'Access denied to this conversation' });
+    }
+
+    // Keep only the OTHER participants' overrides; this call only manages the
+    // caller's own local customization of their contact.
+    chat.contactOverrides = (chat.contactOverrides || []).filter(
+      (o) => o.userId && o.userId.toString() !== userId.toString()
+    );
+
+    if (req.body?.reset === true) {
+      await chat.save();
+      return res.status(200).json({
+        success: true,
+        message: 'Contact customization reset',
+        reset: true,
+        contact: buildContactView(chat, userId),
+      });
+    }
+
+    const { displayName, emojiStatus, profileColor } = req.body || {};
+    const override = { userId };
+
+    if (displayName !== undefined) {
+      const name = String(displayName).trim();
+      if (name.length > 64) {
+        return res.status(400).json({ error: 'Name cannot exceed 64 characters' });
+      }
+      if (name) override.displayName = name;
+    }
+
+    if (emojiStatus !== undefined) {
+      const emoji = String(emojiStatus).trim();
+      if ([...emoji].length > 4) {
+        return res.status(400).json({ error: 'Emoji status is too long' });
+      }
+      override.emojiStatus = emoji;
+    }
+
+    if (profileColor !== undefined) {
+      const color = String(profileColor).trim();
+      if (color && !PROFILE_COLOR_KEYS.includes(color)) {
+        return res.status(400).json({ error: 'Invalid profile color' });
+      }
+      override.profileColor = color;
+    }
+
+    chat.contactOverrides.push(override);
+    await chat.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Contact customized successfully',
+      reset: false,
+      contact: buildContactView(chat, userId),
+    });
+  } catch (error) {
+    console.error('[ChatController.updateContactProfile] Error:', error);
     res.status(500).json({ error: error.message });
   }
 };
@@ -320,7 +594,7 @@ exports.getMessages = async (req, res) => {
         { senderId: userId, isRead: false },
       ];
       chronological = await Message.find(messageQuery)
-        .populate('replyTo', 'text senderId imageUrl')
+        .populate('replyTo', REPLY_POPULATE_FIELDS)
         .sort({ timestamp: 1 })
         .limit(Number(limit))
         .lean();
@@ -330,7 +604,7 @@ exports.getMessages = async (req, res) => {
       }
 
       const descMessages = await Message.find(messageQuery)
-        .populate('replyTo', 'text senderId imageUrl')
+        .populate('replyTo', REPLY_POPULATE_FIELDS)
         .sort({ timestamp: -1 })
         .limit(Number(limit))
         .lean();
@@ -345,9 +619,10 @@ exports.getMessages = async (req, res) => {
       .map((m) => m._id);
 
     if (unreadMessageIds.length > 0) {
+      const readNow = new Date();
       await Message.updateMany(
         { _id: { $in: unreadMessageIds } },
-        { $set: { isRead: true, readAt: new Date() } }
+        { $set: { isRead: true, readAt: readNow, updatedAt: readNow } }
       );
 
       // Reset unread count for current user
@@ -370,7 +645,7 @@ exports.getMessages = async (req, res) => {
 
     let pinnedMsg = null;
     if (chat.pinnedMessage) {
-      pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', 'text senderId imageUrl');
+      pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', REPLY_POPULATE_FIELDS);
     }
 
     // Live typing flag (cross-instance fallback for the SSE push): only
@@ -415,12 +690,18 @@ exports.sendMessage = async (req, res) => {
       replyTo,
       messageType = 'text',
       voiceDuration = 0,
+      clientMessageId,
     } = req.body;
 
     const trimmedText = typeof text === 'string' ? text.trim() : '';
 
     if (!chatId || (!trimmedText && !imageUrl && !fileUrl && messageType !== 'voice')) {
       return res.status(400).json({ error: 'chatId and either text, imageUrl, fileUrl or voice are required' });
+    }
+
+    // A gif message always carries its animated payload in imageUrl.
+    if (messageType === 'gif' && !imageUrl) {
+      return res.status(400).json({ error: 'gif messages require an imageUrl' });
     }
 
     const chat = await PrivateChat.findById(chatId);
@@ -434,6 +715,26 @@ exports.sendMessage = async (req, res) => {
     );
     if (!isParticipant) {
       return res.status(403).json({ error: 'Not authorized in this conversation' });
+    }
+
+    // Idempotency check for multi-server failover retries
+    const cleanClientMsgId =
+      typeof clientMessageId === 'string' && clientMessageId.trim().length > 0
+        ? clientMessageId.trim()
+        : null;
+    if (cleanClientMsgId && typeof Message.findOne === 'function') {
+      const existing = await Message.findOne({
+        chatId,
+        senderId,
+        clientMessageId: cleanClientMsgId,
+      }).populate('replyTo', REPLY_POPULATE_FIELDS);
+      if (existing) {
+        return res.status(201).json({
+          success: true,
+          message: existing,
+          deduplicated: true,
+        });
+      }
     }
 
     // Calculate self-destruct expiry if enabled
@@ -454,12 +755,11 @@ exports.sendMessage = async (req, res) => {
       messageType,
       voiceDuration: Number(voiceDuration) || 0,
       replyTo: mongoose.Types.ObjectId.isValid(replyTo) ? replyTo : null,
+      clientMessageId: cleanClientMsgId,
       isRead: false,
       timestamp: new Date(),
       expiresAt,
     });
-
-    const populatedMessage = await message.populate('replyTo', 'text senderId imageUrl');
 
     // Update conversation metadata
     const recipientId = chat.participants.find(
@@ -477,6 +777,8 @@ exports.sendMessage = async (req, res) => {
     let preview = trimmedText;
     if (messageType === 'voice') {
       preview = '🎤 Voice message';
+    } else if (messageType === 'gif') {
+      preview = trimmedText ? '🎞 ' + trimmedText : '🎞 GIF';
     } else if (imageUrl) {
       preview = trimmedText ? '📷 ' + trimmedText : '📷 Photo';
     } else if (fileUrl) {
@@ -491,23 +793,38 @@ exports.sendMessage = async (req, res) => {
     // Sending a message clears any live typing indicator for this sender
     chat.typingBy = null;
     chat.typingUntil = null;
-    await chat.save();
 
-    // Broadcast in real-time via SSE to participants
+    // Only populate replyTo when the message actually replies to something,
+    // and run it concurrently with chat.save() to cut send latency.
+    const [populatedMessage] = await Promise.all([
+      message.replyTo
+        ? message.populate('replyTo', REPLY_POPULATE_FIELDS)
+        : Promise.resolve(message),
+      chat.save(),
+    ]);
+
+    // Broadcast in real-time via SSE to participants (0ms in-memory push)
     sseService.broadcastNewMessage(populatedMessage, chat.participants);
 
-    // Send instant FCM push notification to recipient device (works even if app is closed!)
+    // Send FCM push notification in the background so it never blocks the
+    // sender's HTTP 201 response (Google OAuth + FCM REST can take 1-3s).
     if (recipientId) {
-      try {
-        const recUser = await User.findById(recipientId).select('fcmToken username displayName');
-        if (recUser && recUser.fcmToken) {
-          await fcmService.sendStealthNotification(recUser.fcmToken, {
-            chatId: chat._id,
-            senderName: req.user.username || 'Safe User',
-          });
+      const pushTask = (async () => {
+        try {
+          const recUser = await User.findById(recipientId).select('fcmToken username displayName');
+          if (recUser && recUser.fcmToken) {
+            await fcmService.sendStealthNotification(recUser.fcmToken, {
+              chatId: chat._id,
+              messageId: message._id,
+              senderName: req.user.username || 'Safe User',
+            });
+          }
+        } catch (err) {
+          console.error('[FCM push error]:', err.message);
         }
-      } catch (err) {
-        console.error('[FCM push error]:', err.message);
+      })();
+      if (typeof req.waitUntil === 'function') {
+        req.waitUntil(pushTask);
       }
     }
 
@@ -539,40 +856,46 @@ exports.markAsRead = async (req, res) => {
       return res.status(404).json({ error: 'Conversation not found' });
     }
 
-    // Mark unread messages sent by others as read
+    // Mark unread messages received from others as read
     const unreadIds = await Message.find({
       chatId,
       senderId: { $ne: userId },
       isRead: false,
     }).distinct('_id');
 
-    const result = await Message.updateMany(
-      { _id: { $in: unreadIds } },
-      { $set: { isRead: true, readAt: new Date() } }
-    );
+    let modifiedCount = 0;
+    if (unreadIds.length > 0) {
+      const readNow = new Date();
+      const result = await Message.updateMany(
+        { _id: { $in: unreadIds } },
+        { $set: { isRead: true, readAt: readNow, updatedAt: readNow } }
+      );
+      modifiedCount = result.modifiedCount || 0;
 
-    // Reset unread count for user
-    if (chat.unreadCounts) {
+      // Broadcast read receipt to update double checkmarks in UI.
+      // messageIds are REQUIRED — clients only flip the ticks for the ids
+      // listed here, otherwise the receipt does nothing.
+      sseService.broadcastReadReceipt(
+        {
+          chatId,
+          readBy: userId,
+          messageIds: unreadIds.map((id) => id.toString()),
+          readAt: new Date().toISOString(),
+        },
+        chat.participants
+      );
+    }
+
+    // Reset unread count for user only if non-zero
+    const currentUnread = chat.unreadCounts?.get(userId.toString()) || 0;
+    if (chat.unreadCounts && currentUnread > 0) {
       chat.unreadCounts.set(userId.toString(), 0);
       await chat.save();
     }
 
-    // Broadcast read receipt to update double checkmarks in UI.
-    // messageIds are REQUIRED — clients only flip the ticks for the ids
-    // listed here, otherwise the receipt does nothing.
-    sseService.broadcastReadReceipt(
-      {
-        chatId,
-        readBy: userId,
-        messageIds: unreadIds.map((id) => id.toString()),
-        readAt: new Date().toISOString(),
-      },
-      chat.participants
-    );
-
     res.status(200).json({
       success: true,
-      modifiedCount: result.modifiedCount,
+      modifiedCount,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -630,6 +953,120 @@ exports.addReaction = async (req, res) => {
 };
 
 /**
+ * Edit a Message (1-minute window)
+ * PUT /api/chat/messages/:messageId
+ *
+ * Rules (Telegram-like):
+ *  - only the original sender may edit
+ *  - only text-bearing messages are editable (text / gif with a caption)
+ *  - editing is allowed for MESSAGE_EDIT_WINDOW_MS after the message was sent
+ */
+const MESSAGE_EDIT_WINDOW_MS = 60 * 1000;
+
+exports.editMessage = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { messageId } = req.params;
+    const { text } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(messageId)) {
+      return res.status(400).json({ error: 'Invalid message id' });
+    }
+
+    const newText = typeof text === 'string' ? text.trim() : '';
+    if (!newText) {
+      return res.status(400).json({ error: 'Message text cannot be empty' });
+    }
+
+    const message = await Message.findById(messageId);
+    if (!message) {
+      return res.status(404).json({ error: 'Message not found' });
+    }
+
+    if (message.senderId.toString() !== userId.toString()) {
+      return res.status(403).json({ error: 'Only the sender can edit a message' });
+    }
+
+    if (message.messageType === 'voice' || message.messageType === 'file') {
+      return res.status(400).json({ error: 'This message type cannot be edited' });
+    }
+
+    const age = Date.now() - new Date(message.timestamp).getTime();
+    if (age > MESSAGE_EDIT_WINDOW_MS) {
+      return res.status(403).json({
+        error: 'Edit window expired (messages can only be edited for 1 minute)',
+        editWindowMs: MESSAGE_EDIT_WINDOW_MS,
+      });
+    }
+
+    message.text = newText;
+    message.isEdited = true;
+    message.editedAt = new Date();
+    await message.save();
+
+    // Keep the conversation list preview in sync when the edited message is
+    // the chat's newest one, otherwise the list would keep showing old text.
+    const chat = await PrivateChat.findById(message.chatId).select(
+      '_id participants lastMessage lastMessagePreview'
+    );
+    if (chat && chat.lastMessage && chat.lastMessage.toString() === message._id.toString()) {
+      chat.lastMessagePreview = (message.messageType === 'gif' ? '🎞 ' : '') + newText;
+      await chat.save();
+    }
+
+    if (chat) {
+      sseService.broadcastMessageEdit(
+        {
+          messageId: message._id,
+          chatId: message.chatId,
+          text: newText,
+          isEdited: true,
+          editedAt: message.editedAt.toISOString(),
+        },
+        chat.participants
+      );
+    }
+
+    res.status(200).json({
+      success: true,
+      message,
+    });
+  } catch (error) {
+    console.error('[ChatController.editMessage] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Real GIF Search (proxy over Giphy / Tenor)
+ * GET /api/chat/gifs?q=<query>&limit=<n>&offset=<n>
+ *
+ * `enabled: false` means no API key is configured. `nextOffset` (null when the
+ * catalogue is exhausted) lets the app append another page while scrolling.
+ * A provider outage answers `enabled: true` with an empty list (and an
+ * `error` hint) so the picker degrades quietly.
+ */
+exports.getGifs = async (req, res) => {
+  try {
+    const { q = '', limit, offset = 0 } = req.query;
+    const result = await gifService.searchGifs(
+      q,
+      Number(limit) || 24,
+      Number(offset) || 0,
+    );
+    res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    res.status(200).json({
+      success: true,
+      enabled: true,
+      provider: gifService.providerKind(),
+      items: [],
+      error: error.message,
+    });
+  }
+};
+
+/**
  * Server-Sent Events (SSE) Stream Endpoint (Serverless & Multi-Instance Aware)
  * GET /api/chat/stream
  */
@@ -658,6 +1095,14 @@ exports.streamChatSSE = async (req, res) => {
       sentIds.clear();
     }
   };
+
+  // Reaction state per message id (no "reactedAt" timestamp exists in the
+  // schema, so — like typing on the Workers path — changes are detected by
+  // signature). `lastReactionChat` remembers the chatId of a message whose
+  // reactions were all removed, so it drops out of the query result but can
+  // still be told apart from "never had reactions".
+  const lastReactionSignature = new Map();
+  const lastReactionChat = new Map();
 
   // Cross-instance database sync (Crucial for Vercel Serverless):
   // Since serverless functions run across separate isolated instances,
@@ -728,6 +1173,23 @@ exports.streamChatSSE = async (req, res) => {
   };
   sseService.on('typing', onSameInstanceTyping);
 
+  // Same-instance message edits: rewrite the bubble instantly instead of
+  // waiting for the DB sync poll.
+  const onSameInstanceMessageEdit = (edit) => {
+    if (!edit || !edit.chatId || !edit.messageId) return;
+    const cid = edit.chatId.toString();
+    if (!userChatIds.has(cid)) return;
+    if (chatId && chatId !== cid) return;
+    sseService.sendEventToClient(res, 'message_edit', {
+      messageId: edit.messageId.toString(),
+      chatId: cid,
+      text: edit.text || '',
+      isEdited: true,
+      editedAt: edit.editedAt || new Date().toISOString(),
+    });
+  };
+  sseService.on('message_edit', onSameInstanceMessageEdit);
+
   const dbSyncInterval = setInterval(async () => {
     if (isChecking) return;
     isChecking = true;
@@ -750,7 +1212,7 @@ exports.streamChatSSE = async (req, res) => {
           senderId: { $ne: userId },
           createdAt: { $gt: lastCheckedTime },
         })
-          .populate('replyTo', 'text senderId')
+          .populate('replyTo', REPLY_POPULATE_FIELDS)
           .sort({ createdAt: 1 });
 
         for (const msg of newMessages) {
@@ -783,6 +1245,81 @@ exports.streamChatSSE = async (req, res) => {
             });
           }
         }
+
+        // 4. Emoji reaction changes (same signature/diff approach as the
+        //    Workers handler — the in-memory broadcast only reaches clients
+        //    on this same instance, so the DB is polled to bridge them).
+        if (chatId) {
+          const reactedMessages = await Message.find({
+            chatId: { $in: chatIds },
+            'reactions.0': { $exists: true },
+          })
+            .sort({ timestamp: -1 })
+            .limit(30)
+            .select('_id chatId reactions')
+            .lean();
+
+          const stillReacted = new Set();
+          for (const m of reactedMessages) {
+            const mid = m._id.toString();
+            stillReacted.add(mid);
+            const cid = m.chatId.toString();
+            lastReactionChat.set(mid, cid);
+            const reactionList = m.reactions || [];
+            const signature = reactionList
+              .map((r) => `${r.user ? r.user.toString() : ''}:${r.emoji || ''}`)
+              .sort()
+              .join(',');
+
+            // The first poll of a fresh connection also emits: the client
+            // fetched the history just before connecting, and the event is
+            // idempotent (it replaces the reaction list), so re-pushing heals
+            // anything that changed in between.
+            if (lastReactionSignature.get(mid) === signature) continue;
+            lastReactionSignature.set(mid, signature);
+
+            sseService.sendEventToClient(res, 'message_reaction', {
+              messageId: mid,
+              chatId: cid,
+              reactions: reactionList,
+            });
+          }
+
+          // Every reaction removed from a message we were tracking.
+          for (const [mid, signature] of lastReactionSignature.entries()) {
+            if (stillReacted.has(mid) || signature === '') continue;
+            lastReactionSignature.set(mid, '');
+            const cid = lastReactionChat.get(mid);
+            lastReactionChat.delete(mid);
+            if (cid) {
+              sseService.sendEventToClient(res, 'message_reaction', {
+                messageId: mid,
+                chatId: cid,
+                reactions: [],
+              });
+            }
+          }
+
+          // 5. Message edits (the 1-minute edit window). Our own edits are
+          //    already applied optimistically by the client, so only
+          //    messages rewritten by the other participant are forwarded.
+          const editedMessages = await Message.find({
+            chatId: { $in: chatIds },
+            senderId: { $ne: userId },
+            isEdited: true,
+            editedAt: { $gt: lastCheckedTime },
+          }).select('_id chatId text isEdited editedAt');
+
+          for (const m of editedMessages) {
+            sseService.sendEventToClient(res, 'message_edit', {
+              messageId: m._id.toString(),
+              chatId: m.chatId.toString(),
+              text: m.text || '',
+              isEdited: true,
+              editedAt: m.editedAt ? m.editedAt.toISOString() : now.toISOString(),
+            });
+          }
+        }
       }
 
       lastCheckedTime = now;
@@ -799,6 +1336,7 @@ exports.streamChatSSE = async (req, res) => {
     sseService.off('new_message', onSameInstanceMessage);
     sseService.off('message_read', onSameInstanceReadReceipt);
     sseService.off('typing', onSameInstanceTyping);
+    sseService.off('message_edit', onSameInstanceMessageEdit);
     removeClient();
     res.end();
   };
@@ -871,10 +1409,12 @@ exports.clearChatHistory = async (req, res) => {
     // Delete all messages in this conversation
     const result = await Message.deleteMany({ chatId });
 
-    // Reset preview
+    // Reset preview & record clear tombstone for local-first mobile sync
     chat.lastMessage = null;
     chat.lastMessagePreview = '';
     chat.lastMessageSender = null;
+    chat.historyClearedAt = new Date();
+    chat.deletedMessages = [];
     await chat.save();
 
     res.status(200).json({
@@ -1065,7 +1605,7 @@ exports.togglePinMessage = async (req, res) => {
 
     let pinnedMsg = null;
     if (chat.pinnedMessage) {
-      pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', 'text senderId imageUrl');
+      pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', REPLY_POPULATE_FIELDS);
     }
 
     res.status(200).json({ success: true, pinnedMessage: pinnedMsg });
@@ -1095,7 +1635,9 @@ exports.deleteMessage = async (req, res) => {
     // Update conversation if needed
     const lastRemaining = await Message.findOne({ chatId }).sort({ timestamp: -1 });
     let remainingPreview = lastRemaining?.text || '';
-    if (!remainingPreview && lastRemaining?.imageUrl) {
+    if (!remainingPreview && lastRemaining?.messageType === 'gif') {
+      remainingPreview = '🎞 GIF';
+    } else if (!remainingPreview && lastRemaining?.imageUrl) {
       remainingPreview = '📷 Photo';
     } else if (!remainingPreview && lastRemaining?.fileUrl) {
       remainingPreview = '📎 ' + (lastRemaining.fileName || 'Document');
@@ -1104,6 +1646,12 @@ exports.deleteMessage = async (req, res) => {
       lastMessage: lastRemaining?._id || null,
       lastMessagePreview: remainingPreview,
       lastMessageAt: lastRemaining?.timestamp || new Date(),
+      $push: {
+        deletedMessages: {
+          $each: [{ messageId: messageId.toString(), deletedAt: new Date() }],
+          $slice: -50,
+        },
+      },
     });
 
     res.status(200).json({ success: true, messageId });

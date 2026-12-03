@@ -23,7 +23,7 @@ foreach ($line in Get-Content '.env') {
     $secrets[$t.Substring(0, $i)] = $t.Substring($i + 1)
 }
 
-$wanted = @('MONGODB_URI', 'JWT_SECRET', 'GOOGLE_CLIENT_ID')
+$wanted = @('MONGODB_URI', 'JWT_SECRET', 'GOOGLE_CLIENT_ID', 'BACKEND_NODES')
 foreach ($name in $wanted) {
     if (-not $secrets.ContainsKey($name) -or [string]::IsNullOrWhiteSpace($secrets[$name])) {
         Write-Host "SKIP  $name (not in .env)" -ForegroundColor Yellow

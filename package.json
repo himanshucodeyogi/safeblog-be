@@ -7,7 +7,9 @@
                     "start":  "node api/index.js",
                     "dev":  "node --watch api/index.js",
                     "seed":  "node config/seed.js",
+"seed:blogs":  "node config/seedDummyBlogs.js",
                     "test":  "node test/backend_test.js",
+                    "test:profile":  "node test/profile_customization_test.js",
                     "cf:dev":  "wrangler dev",
                     "cf:deploy":  "wrangler deploy",
                     "cf:tail":  "wrangler tail"
