@@ -15,10 +15,11 @@
 
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
-const { PrivateChat, Message } = require('../models');
+const { PrivateChat, Message, User } = require('../models');
 const ensureDatabase = require('./db-global.js');
 const { JWT_SECRET } = require('../middleware/auth');
 const sseService = require('../services/sseService');
+const presenceService = require('../services/presenceService');
 
 const encoder = new TextEncoder();
 
@@ -47,7 +48,7 @@ function jsonError(error, code, status) {
   });
 }
 
-async function handleChatStream(request) {
+async function handleChatStream(request, ctx = null) {
   const url = new URL(request.url);
 
   // --- auth (Bearer header or ?token= — EventSource cannot set headers) ---
@@ -70,6 +71,9 @@ async function handleChatStream(request) {
   const userId = user.userId;
   const chatIdFilter = url.searchParams.get('chatId');
   const since = url.searchParams.get('since');
+  const clientId = url.searchParams.get('clientId') || '';
+  const clientTs = Number(url.searchParams.get('clientTs')) || 0;
+  const connId = presenceService.generateConnId();
 
   try {
     await ensureDatabase();
@@ -89,11 +93,22 @@ async function handleChatStream(request) {
 
   // Snapshot this user's chat ids (same as the Express version).
   let userChatIds = new Set();
+  let contactUserIds = new Set();
   try {
     const userChats = await PrivateChat.find({ participants: userId })
-      .select('_id')
+      .select('_id participants')
       .lean();
     userChatIds = new Set(userChats.map((c) => c._id.toString()));
+    for (const c of userChats) {
+      if (Array.isArray(c.participants)) {
+        for (const p of c.participants) {
+          const pid = p && p._id ? p._id.toString() : p ? p.toString() : '';
+          if (pid && pid !== userId) {
+            contactUserIds.add(pid);
+          }
+        }
+      }
+    }
   } catch (err) {
     // Non-fatal: the 1s poll still delivers everything.
   }
@@ -108,17 +123,21 @@ async function handleChatStream(request) {
   // apart from "never had reactions".
   const lastReactionSignature = new Map();
   const lastReactionChat = new Map();
+  const lastPresenceSignature = new Map();
 
   let pingInterval = null;
   let syncInterval = null;
   let hasPolledOnce = false;
   let cleanedUp = false;
+  let pingCount = 0;
+  let registerPromise = null;
 
   let onSameInstanceMessage = null;
   let onSameInstanceReadReceipt = null;
   let onSameInstanceTyping = null;
   let onSameInstanceReaction = null;
   let onSameInstanceMessageEdit = null;
+  let onSameInstancePresence = null;
 
   const cleanup = () => {
     if (cleanedUp) return;
@@ -130,6 +149,14 @@ async function handleChatStream(request) {
     if (onSameInstanceTyping) sseService.off('typing', onSameInstanceTyping);
     if (onSameInstanceReaction) sseService.off('message_reaction', onSameInstanceReaction);
     if (onSameInstanceMessageEdit) sseService.off('message_edit', onSameInstanceMessageEdit);
+    if (onSameInstancePresence) sseService.off('presence', onSameInstancePresence);
+
+    const disconnectTask = presenceService
+      .handleSseDisconnect(userId, connId, { registerPromise })
+      .catch(() => {});
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(disconnectTask);
+    }
   };
 
   const matchesUserChat = (cid, participantIds) => {
@@ -161,6 +188,10 @@ async function handleChatStream(request) {
         chatId: chatIdFilter || 'all',
         timestamp: new Date().toISOString(),
       });
+
+      registerPromise = presenceService
+        .markUserOnline(userId, { connId, clientId, clientTs })
+        .catch(() => {});
 
       // Instant 0ms in-memory push inside the single SafeBlogDO isolate:
       // avoids waiting up to 1-2s for the MongoDB poll tick.
@@ -256,8 +287,42 @@ async function handleChatStream(request) {
       };
       sseService.on('message_edit', onSameInstanceMessageEdit);
 
-      // Keep-alive ping every 20s (proxies/load balancers drop idle streams)
-      pingInterval = setInterval(() => send('ping', { time: Date.now() }), 20000);
+      onSameInstancePresence = (event, participantIds) => {
+        if (!event || !event.userId) return;
+        const contactId = event.userId.toString();
+        if (contactId === userId) return;
+        const isRecipient = Array.isArray(participantIds)
+          ? participantIds.some((p) => p && p.toString() === userId)
+          : contactUserIds.has(contactId);
+        if (!isRecipient) return;
+        contactUserIds.add(contactId);
+        const lastSeenIso = event.lastSeen
+          ? new Date(event.lastSeen).toISOString()
+          : '';
+        lastPresenceSignature.set(
+          contactId,
+          `${event.isOnline ? 1 : 0}:${lastSeenIso}`
+        );
+        send('presence', {
+          userId: contactId,
+          isOnline: !!event.isOnline,
+          lastSeen: event.lastSeen || null,
+          onlineUntil: event.onlineUntil || null,
+          onlineTtlMs: event.onlineTtlMs || 0,
+          timestamp: event.timestamp || new Date().toISOString(),
+        });
+      };
+      sseService.on('presence', onSameInstancePresence);
+
+      // Keep-alive ping every 10s (detects dead sockets faster & keeps proxies open);
+      // refresh DB connection lease every 20s.
+      pingInterval = setInterval(() => {
+        send('ping', { time: Date.now() });
+        pingCount++;
+        if (!cleanedUp && pingCount % 2 === 0) {
+          presenceService.refreshSseConnection(userId, connId).catch(() => {});
+        }
+      }, 10000);
 
       syncInterval = setInterval(async () => {
         if (isChecking || cleanedUp) return;
@@ -273,10 +338,24 @@ async function handleChatStream(request) {
           if (chatIdFilter && mongoose.Types.ObjectId.isValid(chatIdFilter)) {
             queryChats._id = chatIdFilter;
           }
-          const userChats = (await withTimeout(PrivateChat.find(queryChats).select('_id'), 4000, [])) || [];
+          const userChats = (await withTimeout(
+            PrivateChat.find(queryChats).select('_id participants').lean(),
+            4000,
+            []
+          )) || [];
           const chatIds = userChats.map((c) => c._id);
-          for (const cid of chatIds) {
-            userChatIds.add(cid.toString());
+          const pollContactIds = new Set();
+          for (const c of userChats) {
+            userChatIds.add(c._id.toString());
+            if (Array.isArray(c.participants)) {
+              for (const p of c.participants) {
+                const pid = p && p._id ? p._id.toString() : p ? p.toString() : '';
+                if (pid && pid !== userId) {
+                  pollContactIds.add(pid);
+                  contactUserIds.add(pid);
+                }
+              }
+            }
           }
 
           if (chatIds.length > 0) {
@@ -437,6 +516,29 @@ async function handleChatStream(request) {
                   editedAt: m.editedAt ? new Date(m.editedAt).toISOString() : now.toISOString(),
                 });
               }
+            }
+          }
+
+          // 7. Contact presence changes (cross-instance + lease expiry)
+          if (pollContactIds.size > 0 && User && typeof User.find === 'function') {
+            const contacts = (await withTimeout(
+              User.find({ _id: { $in: Array.from(pollContactIds) } })
+                .select('_id isOnline lastActiveDate onlineUntil presenceUpdatedAt')
+                .lean(),
+              4000,
+              []
+            )) || [];
+            const nowMs = now.getTime();
+            for (const contact of contacts) {
+              const cid = contact._id.toString();
+              const presence = presenceService.computeUserPresence(contact, nowMs);
+              const lastSeenIso = presence.lastSeen
+                ? new Date(presence.lastSeen).toISOString()
+                : '';
+              const signature = `${presence.isOnline ? 1 : 0}:${lastSeenIso}`;
+              if (lastPresenceSignature.get(cid) === signature) continue;
+              lastPresenceSignature.set(cid, signature);
+              send('presence', presenceService.buildPresencePayload(cid, presence, nowMs));
             }
           }
 

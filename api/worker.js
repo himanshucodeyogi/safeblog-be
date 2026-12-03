@@ -28,8 +28,10 @@ export { SafeBlogDO };
 // Bump this whenever a deploy adds/changes routes and the running DO is still
 // on an older version (v2 = the /api/chat/gifs release, v3 = GIF pagination
 // via the /api/chat/gifs?offset= cursor, v4 = 0ms in-DO SSE push + non-blocking FCM,
-// v5 = /api/chat/sync delta endpoint + clientMessageId idempotency).
-const DO_INSTANCE_NAME = 'safeblog-app-v5';
+// v5 = /api/chat/sync delta endpoint + clientMessageId idempotency,
+// v6 = encrypted PIN vault fields on User auth flows,
+// v7 = real-time presence SSE + immediate offline endpoint).
+const DO_INSTANCE_NAME = 'safeblog-app-v7';
 
 export default {
   async fetch(request, env) {

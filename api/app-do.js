@@ -31,7 +31,7 @@ export class SafeBlogDO extends DurableObject {
 
     // Long-lived SSE stream (native Workers streaming + 1s DB poll).
     if (url.pathname === '/api/chat/stream') {
-      return handleChatStream(request);
+      return handleChatStream(request, this.ctx);
     }
 
     // Everything else: the Hono app (mounted routes from routes/*.js).

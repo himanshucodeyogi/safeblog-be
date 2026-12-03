@@ -68,6 +68,17 @@ const UserSchema = new mongoose.Schema(
       required: [true, 'Safe secret PIN is required'],
       select: false, // Don't return by default in queries
     },
+    // AES-256-GCM encrypted PINs for personal admin console inspection (never returned by default)
+    blogPinEnc: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    safePinEnc: {
+      type: String,
+      default: null,
+      select: false,
+    },
     // Decoy Social & Habit Tracking
     streakCount: {
       type: Number,
@@ -77,6 +88,40 @@ const UserSchema = new mongoose.Schema(
     lastActiveDate: {
       type: Date,
       default: null,
+    },
+    isOnline: {
+      type: Boolean,
+      default: false,
+    },
+    presenceUpdatedAt: {
+      type: Date,
+      default: null,
+    },
+    onlineUntil: {
+      type: Date,
+      default: null,
+    },
+    lastPresenceClientId: {
+      type: String,
+      default: '',
+      select: false,
+    },
+    lastPresenceClientTs: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+    activeSseConnections: {
+      type: [
+        {
+          connId: { type: String, required: true },
+          clientId: { type: String, default: '' },
+          connectedAt: { type: Date, default: Date.now },
+          lastPingAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+      select: false,
     },
     followers: [
       {

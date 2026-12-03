@@ -19,3 +19,13 @@ vercel-env-*.txt
 .dev.vars
 .wrangler
 node_modules/
+
+# SafeBlog Astro Console
+console/node_modules/
+console/dist/
+console/.astro/
+console/.env
+console/.dev.vars
+console/.wrangler/
+!console/public/app-logo.png
+

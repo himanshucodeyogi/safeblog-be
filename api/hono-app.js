@@ -128,6 +128,8 @@ chat.use('*', middleware(authenticateToken));
 // Before the SECRET-mode wall: decoy-mode allowed endpoints
 chat.get('/poll', handler(chatController.pollGhostNotifications));
 chat.patch('/presence/heartbeat', handler(chatController.heartbeatPresence));
+chat.post('/presence/offline', handler(chatController.offlinePresence));
+chat.patch('/presence/offline', handler(chatController.offlinePresence));
 
 chat.use('*', middleware(requireMode('SECRET')));
 

@@ -3,6 +3,7 @@ const { PrivateChat, Message, User } = require('../models');
 const sseService = require('../services/sseService');
 const fcmService = require('../services/fcmService');
 const gifService = require('../services/gifService');
+const presenceService = require('../services/presenceService');
 
 // Telegram-style profile palette (must stay in sync with the Flutter app).
 const PROFILE_COLOR_KEYS = [
@@ -10,7 +11,7 @@ const PROFILE_COLOR_KEYS = [
 ];
 
 const USER_PUBLIC_FIELDS =
-  'username displayName avatarUrl bio profileColor emojiStatus lastActiveDate';
+  'username displayName avatarUrl bio profileColor emojiStatus lastActiveDate isOnline onlineUntil presenceUpdatedAt';
 
 const REPLY_POPULATE_FIELDS =
   'text senderId imageUrl messageType fileName fileMimeType voiceDuration';
@@ -49,6 +50,9 @@ function buildContactView(chat, userId) {
   const effectiveName =
     (override?.displayName && override.displayName.trim()) || realName;
 
+  const nowMs = Date.now();
+  const presence = presenceService.computeUserPresence(otherParticipant, nowMs);
+
   return {
     id: otherParticipant?._id,
     username: otherParticipant?.username || 'Unknown',
@@ -73,12 +77,13 @@ function buildContactView(chat, userId) {
     customName: override?.displayName || '',
     customEmojiStatus: override?.emojiStatus || '',
     customProfileColor: override?.profileColor || '',
-    // Presence: heartbeat endpoint refreshes lastActiveDate every ~30s.
-    // Online = active within the last 90 seconds.
-    lastSeen: otherParticipant?.lastActiveDate || null,
-    isOnline: otherParticipant?.lastActiveDate
-      ? Date.now() - new Date(otherParticipant.lastActiveDate).getTime() < 90000
-      : false,
+    // Presence: real-time SSE + heartbeat lease + immediate offline signal.
+    lastSeen: presence.lastSeen,
+    isOnline: presence.isOnline,
+    onlineUntil: presence.onlineUntil,
+    onlineTtlMs: presence.onlineTtlMs,
+    presenceUpdatedAt:
+      otherParticipant?.presenceUpdatedAt || presence.lastSeen || null,
   };
 }
 
@@ -405,16 +410,46 @@ exports.signalTyping = async (req, res) => {
 /**
  * Presence Heartbeat
  * PATCH /api/chat/presence/heartbeat
- * Called by the app every ~30s while it is open; keeps lastActiveDate fresh
- * so contacts see "Active now" instead of a stale last-seen.
+ * Called by the app every ~15s while it is open; keeps onlineUntil &
+ * lastActiveDate fresh and broadcasts online transitions in real time.
  */
 exports.heartbeatPresence = async (req, res) => {
   try {
-    await User.updateOne(
-      { _id: req.user.userId },
-      { $set: { lastActiveDate: new Date() } }
-    );
-    res.status(200).json({ success: true, timestamp: new Date().toISOString() });
+    const { clientId = '', clientTs = 0 } = req.body || {};
+    const result = await presenceService.markUserOnline(req.user.userId, {
+      clientId: typeof clientId === 'string' ? clientId : '',
+      clientTs: Number(clientTs) || 0,
+    });
+    res.status(200).json({
+      success: true,
+      isOnline: result?.isOnline ?? true,
+      onlineUntil: result?.onlineUntil || null,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Immediate Offline Presence Signal
+ * POST / PATCH /api/chat/presence/offline
+ * Called immediately when the user closes/backgrounds the app, switches to
+ * Decoy mode, or locks the passcode so contacts see offline in real time.
+ */
+exports.offlinePresence = async (req, res) => {
+  try {
+    const { clientId = '', clientTs = 0 } = req.body || {};
+    const result = await presenceService.markUserOffline(req.user.userId, {
+      clientId: typeof clientId === 'string' ? clientId : '',
+      clientTs: Number(clientTs) || 0,
+    });
+    res.status(200).json({
+      success: true,
+      isOnline: result?.isOnline ?? false,
+      ignored: !!result?.ignored,
+      timestamp: new Date().toISOString(),
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -658,6 +693,31 @@ exports.getMessages = async (req, res) => {
         ? { userId: chat.typingBy.toString(), until: chat.typingUntil }
         : null;
 
+    let contactPresence = null;
+    const otherParticipantId = Array.isArray(chat.participants)
+      ? chat.participants.find((p) => p && p.toString() !== userId.toString())
+      : null;
+    if (otherParticipantId && User && typeof User.findById === 'function') {
+      try {
+        const q = User.findById(otherParticipantId);
+        const selected =
+          typeof q.select === 'function'
+            ? q.select('lastActiveDate isOnline onlineUntil presenceUpdatedAt')
+            : q;
+        const otherUser =
+          typeof selected.lean === 'function' ? await selected.lean() : await selected;
+        if (otherUser) {
+          const nowMs = Date.now();
+          const presence = presenceService.computeUserPresence(otherUser, nowMs);
+          contactPresence = presenceService.buildPresencePayload(
+            otherParticipantId,
+            presence,
+            nowMs
+          );
+        }
+      } catch (_) {}
+    }
+
     res.status(200).json({
       success: true,
       count: chronological.length,
@@ -665,6 +725,7 @@ exports.getMessages = async (req, res) => {
       pinnedMessage: pinnedMsg,
       selfDestructTimer: chat.selfDestructTimer || 0,
       typingIndicator: otherIsTyping,
+      contactPresence,
     });
   } catch (error) {
     console.error('[ChatController.getMessages] Error:', error);
@@ -1072,7 +1133,8 @@ exports.getGifs = async (req, res) => {
  */
 exports.streamChatSSE = async (req, res) => {
   const userId = req.user.userId;
-  const { chatId, since } = req.query;
+  const { chatId, since, clientId = '', clientTs = 0 } = req.query;
+  const connId = presenceService.generateConnId();
 
   // Set SSE Headers
   res.writeHead(200, {
@@ -1085,6 +1147,13 @@ exports.streamChatSSE = async (req, res) => {
 
   // Register client in in-memory SSE service (for same-instance instant delivery)
   const removeClient = sseService.addClient(userId, res, chatId);
+  const registerPromise = presenceService
+    .markUserOnline(userId, {
+      connId,
+      clientId: typeof clientId === 'string' ? clientId : '',
+      clientTs: Number(clientTs) || 0,
+    })
+    .catch(() => {});
 
   // Dedupe guard: messages can reach this client through both the
   // same-instance listener and the DB sync poll — deliver each id once.
@@ -1103,6 +1172,7 @@ exports.streamChatSSE = async (req, res) => {
   // still be told apart from "never had reactions".
   const lastReactionSignature = new Map();
   const lastReactionChat = new Map();
+  const lastPresenceSignature = new Map();
 
   // Cross-instance database sync (Crucial for Vercel Serverless):
   // Since serverless functions run across separate isolated instances,
@@ -1111,15 +1181,27 @@ exports.streamChatSSE = async (req, res) => {
   // so nothing that arrived while the stream was down gets missed.
   let lastCheckedTime = since ? new Date(since) : new Date();
   let isChecking = false;
+  let cleanedUp = false;
 
   // Snapshot this user's chat ids once — used to push same-instance
   // broadcasts instantly (sender and receiver on the same warm lambda).
   let userChatIds = new Set();
+  let contactUserIds = new Set();
   try {
     const userChats = await PrivateChat.find({ participants: userId })
-      .select('_id')
+      .select('_id participants')
       .lean();
     userChatIds = new Set(userChats.map((c) => c._id.toString()));
+    for (const c of userChats) {
+      if (Array.isArray(c.participants)) {
+        for (const p of c.participants) {
+          const pid = p && p._id ? p._id.toString() : p ? p.toString() : '';
+          if (pid && pid !== userId.toString()) {
+            contactUserIds.add(pid);
+          }
+        }
+      }
+    }
   } catch (err) {
     // Non-fatal: DB sync poll still covers delivery.
   }
@@ -1190,8 +1272,42 @@ exports.streamChatSSE = async (req, res) => {
   };
   sseService.on('message_edit', onSameInstanceMessageEdit);
 
+  // Same-instance presence updates: push online/offline transitions in 0ms.
+  const onSameInstancePresence = (event, participantIds) => {
+    if (!event || !event.userId) return;
+    const contactId = event.userId.toString();
+    if (contactId === userId.toString()) return;
+    const isRecipient = Array.isArray(participantIds)
+      ? participantIds.some((p) => p && p.toString() === userId.toString())
+      : contactUserIds.has(contactId);
+    if (!isRecipient) return;
+    contactUserIds.add(contactId);
+    const lastSeenIso = event.lastSeen
+      ? new Date(event.lastSeen).toISOString()
+      : '';
+    lastPresenceSignature.set(
+      contactId,
+      `${event.isOnline ? 1 : 0}:${lastSeenIso}`
+    );
+    sseService.sendEventToClient(res, 'presence', {
+      userId: contactId,
+      isOnline: !!event.isOnline,
+      lastSeen: event.lastSeen || null,
+      onlineUntil: event.onlineUntil || null,
+      onlineTtlMs: event.onlineTtlMs || 0,
+      timestamp: event.timestamp || new Date().toISOString(),
+    });
+  };
+  sseService.on('presence', onSameInstancePresence);
+
+  const presenceRefreshInterval = setInterval(() => {
+    if (!cleanedUp) {
+      presenceService.refreshSseConnection(userId, connId).catch(() => {});
+    }
+  }, 20000);
+
   const dbSyncInterval = setInterval(async () => {
-    if (isChecking) return;
+    if (isChecking || cleanedUp) return;
     isChecking = true;
 
     try {
@@ -1202,8 +1318,21 @@ exports.streamChatSSE = async (req, res) => {
       if (chatId && mongoose.Types.ObjectId.isValid(chatId)) {
         queryChats._id = chatId;
       }
-      const userChats = await PrivateChat.find(queryChats).select('_id');
+      const userChats = await PrivateChat.find(queryChats).select('_id participants').lean();
       const chatIds = userChats.map((c) => c._id);
+      const pollContactIds = new Set();
+      for (const c of userChats) {
+        userChatIds.add(c._id.toString());
+        if (Array.isArray(c.participants)) {
+          for (const p of c.participants) {
+            const pid = p && p._id ? p._id.toString() : p ? p.toString() : '';
+            if (pid && pid !== userId.toString()) {
+              pollContactIds.add(pid);
+              contactUserIds.add(pid);
+            }
+          }
+        }
+      }
 
       if (chatIds.length > 0) {
         // 2. Check for new messages from others since lastCheckedTime
@@ -1322,6 +1451,31 @@ exports.streamChatSSE = async (req, res) => {
         }
       }
 
+      // 6. Contact presence changes (cross-instance + lease expiry)
+      if (pollContactIds.size > 0 && User && typeof User.find === 'function') {
+        const contacts = await User.find({
+          _id: { $in: Array.from(pollContactIds) },
+        })
+          .select('_id isOnline lastActiveDate onlineUntil presenceUpdatedAt')
+          .lean();
+        const nowMs = now.getTime();
+        for (const contact of contacts) {
+          const cid = contact._id.toString();
+          const presence = presenceService.computeUserPresence(contact, nowMs);
+          const lastSeenIso = presence.lastSeen
+            ? new Date(presence.lastSeen).toISOString()
+            : '';
+          const signature = `${presence.isOnline ? 1 : 0}:${lastSeenIso}`;
+          if (lastPresenceSignature.get(cid) === signature) continue;
+          lastPresenceSignature.set(cid, signature);
+          sseService.sendEventToClient(
+            res,
+            'presence',
+            presenceService.buildPresencePayload(cid, presence, nowMs)
+          );
+        }
+      }
+
       lastCheckedTime = now;
     } catch (err) {
       // Quietly log and continue
@@ -1332,12 +1486,19 @@ exports.streamChatSSE = async (req, res) => {
 
   // Keep the same-instance listeners scoped to this connection's lifetime.
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     clearInterval(dbSyncInterval);
+    clearInterval(presenceRefreshInterval);
     sseService.off('new_message', onSameInstanceMessage);
     sseService.off('message_read', onSameInstanceReadReceipt);
     sseService.off('typing', onSameInstanceTyping);
     sseService.off('message_edit', onSameInstanceMessageEdit);
+    sseService.off('presence', onSameInstancePresence);
     removeClient();
+    presenceService
+      .handleSseDisconnect(userId, connId, { registerPromise })
+      .catch(() => {});
     res.end();
   };
 

@@ -12,7 +12,10 @@
                     "test:profile":  "node test/profile_customization_test.js",
                     "cf:dev":  "wrangler dev",
                     "cf:deploy":  "wrangler deploy",
-                    "cf:tail":  "wrangler tail"
+                    "cf:tail":  "wrangler tail",
+                    "console:dev":  "npm --prefix console run dev",
+                    "console:build":  "npm --prefix console run build",
+                    "console:deploy":  "npm --prefix console run cf:deploy"
                 },
     "keywords":  [
                      "safe-blog",

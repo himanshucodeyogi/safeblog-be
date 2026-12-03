@@ -150,6 +150,23 @@ class SSEService extends EventEmitter {
       }
     });
   }
+
+  /**
+   * Broadcast a user's real-time online/offline presence change to contacts.
+   */
+  broadcastPresence(presenceEvent, participantIds = []) {
+    this.emit('presence', presenceEvent, participantIds);
+
+    participantIds.forEach((participantId) => {
+      const pidStr = participantId.toString();
+      if (this.clients.has(pidStr)) {
+        const clientSet = this.clients.get(pidStr);
+        for (const client of clientSet) {
+          this.sendEventToClient(client.res, 'presence', presenceEvent);
+        }
+      }
+    });
+  }
 }
 
 const sseService = new SSEService();

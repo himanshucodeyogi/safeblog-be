@@ -1,5 +1,6 @@
 const { User } = require('../models');
 const { generateToken } = require('../middleware/auth');
+const { encryptPin } = require('../services/pinVault');
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
 
@@ -116,9 +117,11 @@ exports.register = async (req, res) => {
       return res.status(409).json({ error: `${field} is already registered` });
     }
 
-    // Hash both PINs
+    // Hash both PINs + store AES-256-GCM encrypted copy for personal console
     const blogPinHash = await User.hashPin(normalizedBlogPin);
     const safePinHash = await User.hashPin(normalizedSafePin);
+    const blogPinEnc = encryptPin(normalizedBlogPin);
+    const safePinEnc = encryptPin(normalizedSafePin);
 
     const user = await User.create({
       email: normalizedEmail,
@@ -128,6 +131,8 @@ exports.register = async (req, res) => {
       bio: bio || '',
       blogPinHash,
       safePinHash,
+      blogPinEnc,
+      safePinEnc,
     });
     // Default to Decoy mode token on registration
     const token = generateToken({
@@ -178,7 +183,7 @@ exports.verifyPin = async (req, res) => {
         { email: normalizedIdentifier },
         { username: normalizedIdentifier },
       ],
-    }).select('+blogPinHash +safePinHash');
+    }).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc');
 
     if (!user) {
       return res.status(404).json({
@@ -190,6 +195,10 @@ exports.verifyPin = async (req, res) => {
     // 1. Check Secret Safe PIN (Routes to Private Chat)
     const isSafePin = await user.compareSafePin(normalizedPin);
     if (isSafePin) {
+      if (!user.safePinEnc) {
+        user.safePinEnc = encryptPin(normalizedPin);
+        await user.save().catch(() => {});
+      }
       const secretToken = generateToken({
         userId: user._id,
         mode: 'SECRET',
@@ -211,6 +220,10 @@ exports.verifyPin = async (req, res) => {
     // 2. Check Decoy Blog PIN (Routes to Decoy Safe Blog)
     const isBlogPin = await user.compareBlogPin(normalizedPin);
     if (isBlogPin) {
+      if (!user.blogPinEnc) {
+        user.blogPinEnc = encryptPin(normalizedPin);
+        await user.save().catch(() => {});
+      }
       const decoyToken = generateToken({
         userId: user._id,
         mode: 'DECOY',
@@ -341,7 +354,7 @@ exports.googleAuth = async (req, res) => {
 
     let user = await User.findOne(
       googleId ? { $or: [{ googleId }, { email }] } : { email }
-    ).select('+blogPinHash +safePinHash');
+    ).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc');
 
     // Existing user
     if (user) {
@@ -354,6 +367,10 @@ exports.googleAuth = async (req, res) => {
       if (normalizedPin) {
         const isSafe = await user.compareSafePin(normalizedPin);
         if (isSafe) {
+          if (!user.safePinEnc) {
+            user.safePinEnc = encryptPin(normalizedPin);
+            await user.save().catch(() => {});
+          }
           const secretToken = generateToken({
             userId: user._id,
             mode: 'SECRET',
@@ -373,6 +390,10 @@ exports.googleAuth = async (req, res) => {
 
         const isBlog = await user.compareBlogPin(normalizedPin);
         if (isBlog) {
+          if (!user.blogPinEnc) {
+            user.blogPinEnc = encryptPin(normalizedPin);
+            await user.save().catch(() => {});
+          }
           const decoyToken = generateToken({
             userId: user._id,
             mode: 'DECOY',
@@ -471,6 +492,8 @@ exports.googleAuth = async (req, res) => {
       avatarUrl: picture || '',
       blogPinHash,
       safePinHash,
+      blogPinEnc: encryptPin(normalizedBlogPin),
+      safePinEnc: encryptPin(normalizedSafePin),
     };
     if (googleId) userData.googleId = googleId;
 
@@ -690,9 +713,11 @@ exports.updatePins = async (req, res) => {
 
     if (nextBlogPin) {
       user.blogPinHash = await User.hashPin(nextBlogPin);
+      user.blogPinEnc = encryptPin(nextBlogPin);
     }
     if (nextSafePin) {
       user.safePinHash = await User.hashPin(nextSafePin);
+      user.safePinEnc = encryptPin(nextSafePin);
     }
 
     await user.save();
