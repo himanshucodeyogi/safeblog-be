@@ -3,8 +3,15 @@
 #
 # What it does:
 #   1. Copies the secrets from your local .env into Cloudflare Workers
-#      (MONGODB_URI, JWT_SECRET, GOOGLE_CLIENT_ID, FIREBASE_SERVICE_ACCOUNT)
+#      (MONGODB_URI, JWT_SECRET, GOOGLE_CLIENT_ID, FIREBASE_SERVICE_ACCOUNT,
+#       BACKEND_NODES)
 #   2. Deploys the Worker
+#
+# NOTE for multi-account deployments: set BACKEND_NODES in .env to the
+# comma-separated list of ALL worker URLs (e.g. all 6 accounts). Each node
+# then pushes freshly sent messages to every other node's local SSE clients
+# in 0ms (cross-node fan-out). Optional FANOUT_SECRET overrides the shared
+# secret (defaults to JWT_SECRET, which is identical on every node anyway).
 #
 # Nothing is printed to the console except pass/fail per secret.
 
@@ -23,7 +30,7 @@ foreach ($line in Get-Content '.env') {
     $secrets[$t.Substring(0, $i)] = $t.Substring($i + 1)
 }
 
-$wanted = @('MONGODB_URI', 'JWT_SECRET', 'GOOGLE_CLIENT_ID', 'BACKEND_NODES', 'PUBLIC_BLOG_URL')
+$wanted = @('MONGODB_URI', 'JWT_SECRET', 'GOOGLE_CLIENT_ID', 'BACKEND_NODES', 'FANOUT_SECRET', 'PUBLIC_BLOG_URL')
 foreach ($name in $wanted) {
     if (-not $secrets.ContainsKey($name) -or [string]::IsNullOrWhiteSpace($secrets[$name])) {
         Write-Host "SKIP  $name (not in .env)" -ForegroundColor Yellow

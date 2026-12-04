@@ -5,12 +5,15 @@
  *
  * Why this file exists separately from the Express version:
  * Workers has no Node http server and no cross-instance shared memory, so
- * the old in-memory EventEmitter/broadcast path is meaningless here. Instead
- * every open stream polls MongoDB itself (1s cadence, exactly the same
- * queries and payloads the Vercel db-sync fallback already used), which is
- * both cross-instance and stateless. The long-lived response is delivered
- * as a ReadableStream; `cancel()` fires when the client disconnects, so the
- * polling intervals are always torn down.
+ * the old in-memory EventEmitter/broadcast path cannot reach streams on other
+ * isolates. Instead every open stream polls MongoDB itself (300ms cadence for
+ * the live queries, slower stagger for derived state), which is both
+ * cross-instance and stateless. Fresh messages are ALSO pushed in 0ms by the
+ * in-DO broadcast (same node) and by the cross-node fan-out
+ * (services/fanoutService.js → POST /api/internal/fanout-message) — the poll
+ * is the safety net, not the primary path. The long-lived response is
+ * delivered as a ReadableStream; `cancel()` fires when the client
+ * disconnects, so the polling intervals are always torn down.
  */
 
 const mongoose = require('mongoose');
@@ -110,7 +113,7 @@ async function handleChatStream(request, ctx = null) {
       }
     }
   } catch (err) {
-    // Non-fatal: the 1s poll still delivers everything.
+    // Non-fatal: the 300ms poll still delivers everything.
   }
 
   // Signature of the last typing state pushed per chat (change detection).
@@ -131,6 +134,21 @@ async function handleChatStream(request, ctx = null) {
   let cleanedUp = false;
   let pingCount = 0;
   let registerPromise = null;
+
+  // Poll cadence. 300ms (was 1000ms) cuts cross-node delivery latency ~3x on
+  // top of the fan-out push, which makes even the poll path feel instant.
+  // The new-message + typing queries run every tick; the conversation list,
+  // reactions, edits and presence are refreshed on a slower stagger (they are
+  // rare/derived state, and re-querying them every tick only burns DO time).
+  const POLL_INTERVAL_MS = 300;
+  const CHAT_REFRESH_TICKS = 5; //   ~1.5s
+  const SECONDARY_TICKS = 4; //     ~1.2s
+
+  // Cached conversation list between refreshes (the connect-time snapshot
+  // covers existing chats; a newly created one is discovered within ~1.5s).
+  let cachedChatIds = [];
+  let cachedPollContactIds = new Set();
+  let tickCount = 0;
 
   let onSameInstanceMessage = null;
   let onSameInstanceReadReceipt = null;
@@ -328,35 +346,40 @@ async function handleChatStream(request, ctx = null) {
         if (isChecking || cleanedUp) return;
         isChecking = true;
         try {
+          tickCount += 1;
           const now = new Date();
           const querySince = hasPolledOnce
             ? new Date(lastCheckedTime.getTime() - 2000)
             : lastCheckedTime;
 
-          // 1. This user's chats
-          const queryChats = { participants: userId };
-          if (chatIdFilter && mongoose.Types.ObjectId.isValid(chatIdFilter)) {
-            queryChats._id = chatIdFilter;
-          }
-          const userChats = (await withTimeout(
-            PrivateChat.find(queryChats).select('_id participants').lean(),
-            4000,
-            []
-          )) || [];
-          const chatIds = userChats.map((c) => c._id);
-          const pollContactIds = new Set();
-          for (const c of userChats) {
-            userChatIds.add(c._id.toString());
-            if (Array.isArray(c.participants)) {
-              for (const p of c.participants) {
-                const pid = p && p._id ? p._id.toString() : p ? p.toString() : '';
-                if (pid && pid !== userId) {
-                  pollContactIds.add(pid);
-                  contactUserIds.add(pid);
+          // 1. This user's chats — refreshed on a stagger, reused otherwise.
+          if (cachedChatIds.length === 0 || tickCount % CHAT_REFRESH_TICKS === 0) {
+            const queryChats = { participants: userId };
+            if (chatIdFilter && mongoose.Types.ObjectId.isValid(chatIdFilter)) {
+              queryChats._id = chatIdFilter;
+            }
+            const userChats = (await withTimeout(
+              PrivateChat.find(queryChats).select('_id participants').lean(),
+              4000,
+              []
+            )) || [];
+            cachedChatIds = userChats.map((c) => c._id);
+            cachedPollContactIds = new Set();
+            for (const c of userChats) {
+              userChatIds.add(c._id.toString());
+              if (Array.isArray(c.participants)) {
+                for (const p of c.participants) {
+                  const pid = p && p._id ? p._id.toString() : p ? p.toString() : '';
+                  if (pid && pid !== userId) {
+                    cachedPollContactIds.add(pid);
+                    contactUserIds.add(pid);
+                  }
                 }
               }
             }
           }
+          const chatIds = cachedChatIds;
+          const pollContactIds = cachedPollContactIds;
 
           if (chatIds.length > 0) {
             // 2. New messages from others since last check (safety net for
@@ -443,7 +466,9 @@ async function handleChatStream(request, ctx = null) {
             //    instead (only the conversation screen renders reactions, so
             //    a global stream has nothing to update — see the chatIdFilter
             //    guard below). Same signature/diff approach as typing.
-            if (chatIdFilter) {
+            // Staggered (tickCount % SECONDARY_TICKS) because reactions are
+            // rare — the first poll of a connection still runs to heal state.
+            if (chatIdFilter && (tickCount <= 1 || tickCount % SECONDARY_TICKS === 0)) {
               const reactedMessages = (await withTimeout(Message.find({
                 chatId: { $in: chatIds },
                 'reactions.0': { $exists: true },
@@ -498,13 +523,18 @@ async function handleChatStream(request, ctx = null) {
             // 6. Message edits (the 1-minute edit window) — same reason as
             //    reactions: the client that edited already shows the new text
             //    optimistically, only the other participant is forwarded.
-            const editedMessages = (await withTimeout(Message.find({
-              chatId: { $in: chatIds },
-              senderId: { $ne: userId },
-              isEdited: true,
-              editedAt: { $gt: lastCheckedTime },
-            })
-              .select('_id chatId text isEdited editedAt'), 4000, [])) || [];
+            // Staggered like reactions: edits are rare, and each one is also
+            // pushed to this node's clients through the fan-out path.
+            const editedMessages =
+              tickCount <= 1 || tickCount % SECONDARY_TICKS === 0
+                ? (await withTimeout(Message.find({
+                    chatId: { $in: chatIds },
+                    senderId: { $ne: userId },
+                    isEdited: true,
+                    editedAt: { $gt: lastCheckedTime },
+                  })
+                    .select('_id chatId text isEdited editedAt'), 4000, [])) || []
+                : [];
 
             for (const m of editedMessages) {
               if (!chatIdFilter || chatIdFilter === m.chatId.toString()) {
@@ -519,8 +549,16 @@ async function handleChatStream(request, ctx = null) {
             }
           }
 
-          // 7. Contact presence changes (cross-instance + lease expiry)
-          if (pollContactIds.size > 0 && User && typeof User.find === 'function') {
+          // 7. Contact presence changes (cross-instance + lease expiry). Presence is
+          //    pushed to same-node clients instantly by the presence listener;
+          //    this poll is the cross-instance safety net, so it runs on the
+          //    secondary stagger.
+          if (
+            pollContactIds.size > 0 &&
+            User &&
+            typeof User.find === 'function' &&
+            tickCount % SECONDARY_TICKS === 0
+          ) {
             const contacts = (await withTimeout(
               User.find({ _id: { $in: Array.from(pollContactIds) } })
                 .select('_id isOnline lastActiveDate onlineUntil presenceUpdatedAt')
@@ -551,7 +589,7 @@ async function handleChatStream(request, ctx = null) {
         } finally {
           isChecking = false;
         }
-      }, 1000);
+      }, POLL_INTERVAL_MS);
     },
 
     cancel() {

@@ -36,7 +36,10 @@ export { SafeBlogDO };
 //      and timezone-correct Today/Calendar responses).
 // v10 = real public profile share links (GET /u/:username) + request-derived
 //       share URL instead of the hard-coded third-party domain.
-const DO_INSTANCE_NAME = 'safeblog-app-v10';
+// v11 = 10x faster messaging: cross-node SSE fan-out (POST
+//       /api/internal/fanout-message), atomic chat metadata updateOne in
+//       sendMessage, 300ms SSE db-sync poll + staggered secondary queries.
+const DO_INSTANCE_NAME = 'safeblog-app-v11';
 
 export default {
   async fetch(request, env) {

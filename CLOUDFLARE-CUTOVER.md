@@ -31,13 +31,43 @@ instance is plenty and behaves like a small always-warm Node process.
 |---|---|---|
 | Runtime | Express on Node serverless | Hono inside a Durable Object |
 | Routing | Express (`routes/*.js`) | Hono mirror (`api/hono-app.js`) — same paths, middleware, order; **same controllers** (adapted by `api/express-compat.js`) |
-| SSE `/api/chat/stream` | Node http stream + in-memory EventEmitter + 1s db-sync | Native `ReadableStream` (`api/sse-handler.js`) + 1s db-sync incl. typing-flag poll (timeout-guarded) |
+| SSE `/api/chat/stream` | Node http stream + in-memory EventEmitter + 1s db-sync | Native `ReadableStream` (`api/sse-handler.js`) + 300ms db-sync (staggered secondary queries) |
 | FCM push | `firebase-admin` (Node only) | WebCrypto service-JWT + FCM v1 REST (`services/fcm-http.js`); firebase-admin still used when running on Node |
 | Google auth | `google-auth-library` | Same, lazily loaded; auto-falls back to Google tokeninfo REST on Workers |
 | MongoDB | mongoose (pooled) | Same mongoose **inside the DO**; aliased to the Node entry (`browser` field is a driver-less stub) |
 
 The Express app (`api/index.js`) is untouched — Vercel keeps working until
 you retire it.
+
+## Instant messaging across the multi-account pool (v11)
+
+Round-robin routing put the sender's REST call and the receiver's SSE stream
+on different accounts ~5/6 of the time, and an in-DO broadcast only reaches
+clients connected to that same DO — so cross-node messages waited for the
+DB poll, and send requests whose worker was cold/rate-limited burned the full
+retry timeout (the intermittent 3-4s sends). Four changes fix this:
+
+1. **Cross-node fan-out** (`services/fanoutService.js` → `POST /api/internal/fanout-message`):
+   right after a message is persisted, the sending node forwards it to every
+   other node in `BACKEND_NODES`; each node re-broadcasts through its local
+   `sseService`, delivering to its own SSE clients in 0ms. Requires the
+   same `JWT_SECRET` on every account (already true) and `BACKEND_NODES` set
+   to the comma-separated list of **all** worker URLs on every account.
+   Oversized base64 media payloads are skipped (the DB poll covers them).
+2. **Sticky client routing** (`mobile/lib/services/backend_pool.dart`): REST +
+   SSE now share one healthy server while it works, so both land in one DO
+   (warm TLS + warm mongoose); a new sticky is chosen only on failure.
+3. **Atomic send path** (`chatController.sendMessage`): one
+   `PrivateChat.updateOne` (`$set` + `$inc` on the recipient's `unreadCounts`
+   entry) instead of a read-modify-write document save — fast, and no
+   VersionError when both participants write the chat concurrently.
+4. **Client failover budget**: text sends use a 5s timeout and at most 2
+   attempts (was 15s × up to 6 servers); `clientMessageId` idempotency keeps
+   retries duplicate-free.
+
+Deploy order: set `BACKEND_NODES` (and optionally `FANOUT_SECRET`) on every
+account, then `wrangler deploy` per account — the DO instance name bump
+(`safeblog-app-v11`) is what actually swaps in the new code.
 
 ## Files added
 

@@ -163,6 +163,9 @@ async function testNonBlockingFcmInSendMessage() {
           selfDestructTimer: 0,
           save: async () => {},
         }),
+        // sendMessage now updates conversation metadata with a single atomic
+        // updateOne instead of a read-modify-write document save.
+        updateOne: async () => ({ acknowledged: true, modifiedCount: 1 }),
       },
       Message: {
         create: async (doc) => ({

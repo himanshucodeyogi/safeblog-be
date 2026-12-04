@@ -4,6 +4,7 @@ const sseService = require('../services/sseService');
 const fcmService = require('../services/fcmService');
 const gifService = require('../services/gifService');
 const presenceService = require('../services/presenceService');
+const fanoutService = require('../services/fanoutService');
 
 // Telegram-style profile palette (must stay in sync with the Flutter app).
 const PROFILE_COLOR_KEYS = [
@@ -822,18 +823,17 @@ exports.sendMessage = async (req, res) => {
       expiresAt,
     });
 
-    // Update conversation metadata
+    // Update conversation metadata.
+    // A single atomic updateOne (instead of a read-modify-write save()) keeps
+    // the send path fast and safe: both participants may write this chat
+    // document concurrently (previews, read receipts, typing flags), and a
+    // full-document save of a stale doc would either overwrite the other
+    // participant's write or fail with a mongoose VersionError (which the
+    // client would then retry — doubling send latency).
     const recipientId = chat.participants.find(
       (p) => p.toString() !== senderId.toString()
     );
-
     const recipientIdStr = recipientId ? recipientId.toString() : '';
-    const currentUnread = chat.unreadCounts?.get(recipientIdStr) || 0;
-
-    if (!chat.unreadCounts) {
-      chat.unreadCounts = new Map();
-    }
-    chat.unreadCounts.set(recipientIdStr, currentUnread + 1);
 
     let preview = trimmedText;
     if (messageType === 'voice') {
@@ -847,25 +847,47 @@ exports.sendMessage = async (req, res) => {
       preview = trimmedText ? '📎 ' + trimmedText : '📎 ' + fName;
     }
 
-    chat.lastMessage = message._id;
-    chat.lastMessageAt = message.timestamp;
-    chat.lastMessagePreview = preview.length > 80 ? preview.substring(0, 80) + '...' : preview;
-    chat.lastMessageSender = senderId;
-    // Sending a message clears any live typing indicator for this sender
-    chat.typingBy = null;
-    chat.typingUntil = null;
+    const chatUpdate = {
+      $set: {
+        lastMessage: message._id,
+        lastMessageAt: message.timestamp,
+        lastMessagePreview:
+          preview.length > 80 ? preview.substring(0, 80) + '...' : preview,
+        lastMessageSender: senderId,
+        // Sending a message clears any live typing indicator for this sender
+        typingBy: null,
+        typingUntil: null,
+      },
+    };
+    // Atomic unread bump: `unreadCounts` is a Map stored as {"<userId>": n},
+    // so the dotted path increments exactly the recipient's counter.
+    if (recipientIdStr) {
+      chatUpdate.$inc = { [`unreadCounts.${recipientIdStr}`]: 1 };
+    }
 
     // Only populate replyTo when the message actually replies to something,
-    // and run it concurrently with chat.save() to cut send latency.
+    // and run it concurrently with the chat metadata update to cut latency.
     const [populatedMessage] = await Promise.all([
       message.replyTo
         ? message.populate('replyTo', REPLY_POPULATE_FIELDS)
         : Promise.resolve(message),
-      chat.save(),
+      PrivateChat.updateOne({ _id: chat._id }, chatUpdate),
     ]);
 
     // Broadcast in real-time via SSE to participants (0ms in-memory push)
     sseService.broadcastNewMessage(populatedMessage, chat.participants);
+
+    // Cross-node fan-out: push instantly to SSE clients connected to OTHER
+    // backend deployments (round-robin puts a phone's REST call and the other
+    // phone's stream on different nodes ~5/6 of the time). Scheduled in the
+    // background so it never delays the sender's 201.
+    const fanoutTask = fanoutService.fanoutNewMessage(
+      populatedMessage,
+      chat.participants
+    );
+    if (fanoutTask && typeof req.waitUntil === 'function') {
+      req.waitUntil(fanoutTask);
+    }
 
     // Send FCM push notification in the background so it never blocks the
     // sender's HTTP 201 response (Google OAuth + FCM REST can take 1-3s).

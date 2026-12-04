@@ -17,6 +17,7 @@ const { handler, middleware } = require('./express-compat');
 const authController = require('../controllers/authController');
 const blogController = require('../controllers/blogController');
 const chatController = require('../controllers/chatController');
+const sseService = require('../services/sseService');
 const {
   authenticateToken,
   optionalAuth,
@@ -96,6 +97,34 @@ app.get('/u/:username', async (c) => {
       500
     );
   }
+});
+
+// --------------------------------------------------- internal: SSE fan-out
+// Called by ANOTHER backend node right after it persisted a message, so this
+// node's local SSE clients get the message in 0ms instead of waiting for the
+// 300ms DB poll. Not user-facing: no JWT, a shared secret (FANOUT_SECRET,
+// falling back to JWT_SECRET which is identical on every node) is required
+// instead. See services/fanoutService.js.
+app.post('/api/internal/fanout-message', async (c) => {
+  const expected = process.env.FANOUT_SECRET || process.env.JWT_SECRET || '';
+  const provided = c.req.header('x-fanout-secret') || '';
+  if (!expected || provided !== expected) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const message = body?.message;
+  const participantIds = Array.isArray(body?.participantIds)
+    ? body.participantIds
+    : null;
+  if (!message || !message._id || !participantIds || participantIds.length === 0) {
+    return c.json({ error: 'Invalid payload' }, 400);
+  }
+
+  // The stream handlers registered in api/sse-handler.js deliver this to the
+  // recipient's open connection(s) on THIS node and dedupe by message id.
+  sseService.broadcastNewMessage(message, participantIds);
+  return c.json({ success: true }, 200);
 });
 
 // ---------------------------------------------------------------- auth

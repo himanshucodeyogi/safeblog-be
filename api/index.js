@@ -7,6 +7,7 @@ const authRoutes = require('../routes/authRoutes');
 const blogRoutes = require('../routes/blogRoutes');
 const blogController = require('../controllers/blogController');
 const chatRoutes = require('../routes/chatRoutes');
+const sseService = require('../services/sseService');
 
 const app = express();
 
@@ -99,6 +100,27 @@ app.get('/u/:username', async (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/blogs', blogRoutes);
 app.use('/api/chat', chatRoutes);
+
+// Internal: cross-node SSE fan-out (called by another backend node right
+// after it persisted a message, so this node's local SSE clients receive it
+// in 0ms instead of waiting for the DB poll). No user JWT — a shared secret
+// (FANOUT_SECRET, falling back to JWT_SECRET, identical on every node) is
+// required instead. See services/fanoutService.js.
+app.post('/api/internal/fanout-message', express.json({ limit: '1mb' }), (req, res) => {
+  const expected = process.env.FANOUT_SECRET || process.env.JWT_SECRET || '';
+  const provided = req.get('x-fanout-secret') || '';
+  if (!expected || provided !== expected) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const { message, participantIds } = req.body || {};
+  if (!message || !message._id || !Array.isArray(participantIds) || participantIds.length === 0) {
+    return res.status(400).json({ error: 'Invalid payload' });
+  }
+
+  sseService.broadcastNewMessage(message, participantIds);
+  res.status(200).json({ success: true });
+});
 
 // 404 Handler
 app.use((req, res) => {

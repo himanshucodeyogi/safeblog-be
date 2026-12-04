@@ -147,6 +147,10 @@ MessageSchema.index({ chatId: 1, timestamp: -1 });
 MessageSchema.index({ chatId: 1, updatedAt: 1 });
 MessageSchema.index({ chatId: 1, isRead: 1 });
 MessageSchema.index({ senderId: 1, timestamp: -1 });
+// Exact shape of the SSE db-sync poll in api/sse-handler.js
+// ({ chatId: { $in }, senderId: { $ne }, createdAt: { $gt } }) so the 300ms
+// safety-net query never falls back to a scan.
+MessageSchema.index({ chatId: 1, senderId: 1, createdAt: -1 });
 MessageSchema.index(
   { chatId: 1, senderId: 1, clientMessageId: 1 },
   {
