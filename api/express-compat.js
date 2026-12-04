@@ -29,6 +29,12 @@ function buildReq(c) {
     params: { ...c.req.param() },
     body: null,
     originalUrl: url.pathname + url.search,
+    protocol: headers['x-forwarded-proto']?.split(',')[0]?.trim() || url.protocol.replace(':', ''),
+    hostname: url.hostname,
+    secure: url.protocol === 'https:',
+    get(name) {
+      return headers[String(name).toLowerCase()];
+    },
     user: c.get('user') || null,
     waitUntil(promise) {
       const p = Promise.resolve(promise).catch((err) => {

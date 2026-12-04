@@ -14,8 +14,202 @@ const DAILY_PROMPTS = [
   "Describe a place where you feel completely at ease.",
 ];
 
-const PUBLIC_BLOG_URL =
-  process.env.PUBLIC_BLOG_URL || 'https://blogspace.app';
+const DEFAULT_PUBLIC_BLOG_URL =
+  'https://safeblog-be.wearepartnerha.workers.dev';
+
+const firstHeaderValue = (value) => {
+  if (Array.isArray(value)) return String(value[0] || '').trim();
+  if (typeof value !== 'string') return '';
+  return value.split(',')[0].trim();
+};
+
+/**
+ * Base URL used for shareable profile links.
+ *
+ * Prefer an explicit PUBLIC_BLOG_URL. Otherwise use the host that actually
+ * served this request, so every deployment (workers.dev, custom domain,
+ * localhost) produces its own real, working link instead of a hard-coded
+ * third-party domain.
+ */
+const resolvePublicBaseUrl = (req) => {
+  const configured = String(process.env.PUBLIC_BLOG_URL || '').trim();
+  if (configured) return configured.replace(/\/+$/, '');
+
+  const headers = req?.headers || {};
+  const host =
+    firstHeaderValue(headers['x-forwarded-host']) ||
+    firstHeaderValue(headers.host) ||
+    (typeof req?.get === 'function' ? req.get('host') : '') ||
+    '';
+  if (host) {
+    const proto =
+      firstHeaderValue(headers['x-forwarded-proto']) ||
+      req?.protocol ||
+      'https';
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  }
+
+  return DEFAULT_PUBLIC_BLOG_URL;
+};
+
+exports.resolvePublicBaseUrl = resolvePublicBaseUrl;
+
+// HTML helpers for the public profile page (GET /u/:username)
+const HTML_ESCAPES = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+const escapeHtml = (value) =>
+  String(value == null ? '' : value).replace(
+    /[&<>"']/g,
+    (char) => HTML_ESCAPES[char]
+  );
+
+const excerpt = (text, maxLength = 600) => {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  return clean.length > maxLength
+    ? `${clean.slice(0, maxLength).trimEnd()}…`
+    : clean;
+};
+
+const formatProfileDate = (value) => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+};
+
+const safeAvatarUrl = (value) => {
+  const url = String(value || '').trim();
+  if (/^https?:\/\//i.test(url) || /^data:image\//i.test(url)) return url;
+  return '';
+};
+
+const renderPublicProfileNotFound = (username) => `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Profile not found · Safe Blog</title>
+  <style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#faf7f1;color:#2c2724;font-family:Georgia,'Times New Roman',serif}
+    main{text-align:center;padding:40px 24px}
+    h1{margin:0 0 10px;font-size:28px}
+    p{margin:0;color:#7a716b;font-family:system-ui,sans-serif;font-size:14px}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Profile not found</h1>
+    <p>@${escapeHtml(username)} does not exist on Safe Blog.</p>
+  </main>
+</body>
+</html>`;
+
+const renderPublicProfilePage = ({ user, posts, baseUrl, totalStories }) => {
+  const username = user.username;
+  const displayName = user.displayName || username;
+  const bio =
+    user.bio || 'Daily thoughts, stories and reflections on Safe Blog.';
+  const emojiStatus = user.emojiStatus || '';
+  const initials = String(displayName).trim().slice(0, 2).toUpperCase();
+  const avatarUrl = safeAvatarUrl(user.avatarUrl);
+  const profileUrl = `${baseUrl}/u/${encodeURIComponent(username)}`;
+  const followersCount = user.followers?.length || 0;
+  const followingCount = user.following?.length || 0;
+
+  const avatar = avatarUrl
+    ? `<img class="avatar" src="${escapeHtml(avatarUrl)}" alt="${escapeHtml(
+        displayName
+      )}">`
+    : `<div class="avatar avatar-initials" aria-hidden="true">${escapeHtml(
+        initials
+      )}</div>`;
+
+  const storyCards = posts.length
+    ? posts
+        .map(
+          (post) => `<article class="story">
+        <div class="story-meta">
+          <span class="mood">${escapeHtml(post.mood || 'Reflective')}</span>
+          <time datetime="${escapeHtml(
+            post.createdAt ? new Date(post.createdAt).toISOString() : ''
+          )}">${escapeHtml(formatProfileDate(post.createdAt))}</time>
+        </div>
+        <h3>${escapeHtml(post.title || 'Untitled')}</h3>
+        <p>${escapeHtml(excerpt(post.content))}</p>
+      </article>`
+        )
+        .join('\n')
+    : '<p class="empty">No public stories yet.</p>';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${escapeHtml(displayName)} (@${escapeHtml(username)}) · Safe Blog</title>
+  <meta name="description" content="${escapeHtml(excerpt(bio, 160))}">
+  <meta property="og:type" content="profile">
+  <meta property="og:title" content="${escapeHtml(displayName)} (@${escapeHtml(
+    username
+  )})">
+  <meta property="og:description" content="${escapeHtml(excerpt(bio, 160))}">
+  <meta property="og:url" content="${escapeHtml(profileUrl)}">
+  <link rel="canonical" href="${escapeHtml(profileUrl)}">
+  <style>
+    :root{color-scheme:light;--paper:#faf7f1;--ink:#2c2724;--muted:#7a716b;--gold:#b8882a;--line:#e9e1d4;--card:#fffdf9}
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--paper);color:var(--ink);font-family:Georgia,'Times New Roman',serif}
+    .wrap{width:min(680px,100%);margin:0 auto;padding:40px 20px 64px}
+    .profile{text-align:center;padding:8px 0 28px;border-bottom:1px solid var(--line)}
+    .avatar{width:96px;height:96px;border-radius:50%;object-fit:cover;display:inline-grid;place-items:center;box-shadow:0 8px 24px rgba(89,62,16,.16)}
+    .avatar-initials{background:linear-gradient(135deg,#d7b25b,#a87b1f);color:#fff;font-family:system-ui,sans-serif;font-size:32px;font-weight:700;letter-spacing:.5px}
+    h1{margin:16px 0 4px;font-size:30px;line-height:1.2}
+    .handle{margin:0;color:var(--gold);font-family:system-ui,sans-serif;font-size:14px;font-weight:600}
+    .bio{margin:14px auto 0;max-width:480px;color:var(--muted);font-family:system-ui,sans-serif;font-size:15px;line-height:1.6;white-space:pre-line}
+    .stats{display:flex;justify-content:center;gap:34px;margin-top:22px}
+    .stat strong{display:block;font-family:system-ui,sans-serif;font-size:19px}
+    .stat span{display:block;margin-top:2px;color:var(--muted);font-family:system-ui,sans-serif;font-size:12px;text-transform:uppercase;letter-spacing:.08em}
+    h2{margin:34px 0 16px;font-size:13px;font-family:system-ui,sans-serif;text-transform:uppercase;letter-spacing:.14em;color:var(--muted)}
+    .story{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 20px;margin-bottom:14px}
+    .story-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;font-family:system-ui,sans-serif;font-size:12px;color:var(--muted)}
+    .mood{background:#f4ead4;color:#8a651c;border-radius:999px;padding:4px 10px;font-weight:600}
+    .story h3{margin:0 0 8px;font-size:20px;line-height:1.3}
+    .story p{margin:0;color:#57504a;font-family:system-ui,sans-serif;font-size:14px;line-height:1.65}
+    .empty{color:var(--muted);font-family:system-ui,sans-serif;font-size:14px}
+    footer{margin-top:40px;text-align:center;color:var(--muted);font-family:system-ui,sans-serif;font-size:12px}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="profile">
+      ${avatar}
+      <h1>${escapeHtml(displayName)}${emojiStatus ? ` ${escapeHtml(emojiStatus)}` : ''}</h1>
+      <p class="handle">@${escapeHtml(username)}</p>
+      <p class="bio">${escapeHtml(bio)}</p>
+      <div class="stats">
+        <div class="stat"><strong>${followersCount}</strong><span>Followers</span></div>
+        <div class="stat"><strong>${followingCount}</strong><span>Following</span></div>
+        <div class="stat"><strong>${totalStories}</strong><span>Stories</span></div>
+      </div>
+    </header>
+    <section>
+      <h2>Public stories</h2>
+      ${storyCards}
+    </section>
+    <footer>Safe Blog · ${escapeHtml(username)}</footer>
+  </main>
+</body>
+</html>`;
+};
 
 const MAX_TZ_OFFSET_MINUTES = 840; // UTC+14
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1193,7 +1387,9 @@ exports.getUserProfile = async (req, res) => {
         followingCount: user.following?.length || 0,
         isOwner,
         isFollowing,
-        shareUrl: `${PUBLIC_BLOG_URL.replace(/\/+$/, '')}/u/${user.username}`,
+        shareUrl: `${resolvePublicBaseUrl(req)}/u/${encodeURIComponent(
+          user.username
+        )}`,
         joinedAt: user.createdAt,
         counts: {
           posts: decoratedPosts.length,
@@ -1209,4 +1405,52 @@ exports.getUserProfile = async (req, res) => {
     console.error('[BlogController.getUserProfile] Error:', error);
     res.status(500).json({ error: error.message });
   }
+};
+
+/**
+ * Public profile page (GET /u/:username)
+ *
+ * Renders the shareable profile link as real HTML so copies of the link open
+ * a working profile instead of a 404 or a third-party domain. Only public,
+ * non-draft stories are shown.
+ */
+exports.buildPublicProfilePage = async (username, requestedBaseUrl) => {
+  const normalizedUsername = String(username || '').trim().toLowerCase();
+  if (!/^[a-z0-9_]{3,30}$/.test(normalizedUsername)) {
+    return {
+      status: 404,
+      html: renderPublicProfileNotFound(normalizedUsername.slice(0, 30)),
+    };
+  }
+
+  const user = await User.findOne({ username: normalizedUsername }).lean();
+  if (!user || user.isActive === false) {
+    return {
+      status: 404,
+      html: renderPublicProfileNotFound(normalizedUsername),
+    };
+  }
+
+  const publicFilter = {
+    userId: user._id,
+    isDraft: false,
+    isPublic: true,
+  };
+  const [posts, totalStories] = await Promise.all([
+    DecoyBlog.find(publicFilter)
+      .select('title content mood createdAt')
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .lean(),
+    DecoyBlog.countDocuments(publicFilter),
+  ]);
+
+  const baseUrl =
+    String(requestedBaseUrl || '').replace(/\/+$/, '') ||
+    resolvePublicBaseUrl();
+
+  return {
+    status: 200,
+    html: renderPublicProfilePage({ user, posts, baseUrl, totalStories }),
+  };
 };

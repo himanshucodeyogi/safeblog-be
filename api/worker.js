@@ -34,7 +34,9 @@ export { SafeBlogDO };
 // v8 = decoyToken on SECRET verifyPin/googleAuth + serverTime on /api/chat/poll,
 // v9 = decoy blog comments, notifications, follow/unfollow, real search/sort
 //      and timezone-correct Today/Calendar responses).
-const DO_INSTANCE_NAME = 'safeblog-app-v9';
+// v10 = real public profile share links (GET /u/:username) + request-derived
+//       share URL instead of the hard-coded third-party domain.
+const DO_INSTANCE_NAME = 'safeblog-app-v10';
 
 export default {
   async fetch(request, env) {

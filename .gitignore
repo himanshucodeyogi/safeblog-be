@@ -3,6 +3,7 @@ mobile/
 .env
 .vercel
 npm-debug.log*
+*.log
 yarn-debug.log*
 yarn-error.log*
 .DS_Store
@@ -29,3 +30,5 @@ console/.dev.vars
 console/.wrangler/
 !console/public/app-logo.png
 
+.vercel
+.env*

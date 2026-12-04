@@ -67,6 +67,37 @@ app.get('/api/health', async (c) => {
 // Direct alias for backward-compatible Phase 1 daily prompt
 app.get('/api/blogs/prompts/today', handler(blogController.getLegacyTodayPrompt));
 
+// Latest published Safe Blog mobile build (Help → "Check for Updates").
+const appVersionInfo = {
+  latestVersion: '2.5.0',
+  minimumVersion: '2.4.0',
+  downloadUrl: '',
+  notes:
+    'Stealth chat performance, media auto-download preferences and the new privacy guards.',
+};
+app.get('/api/app/version', (c) =>
+  c.json({ ...appVersionInfo, timestamp: new Date().toISOString() })
+);
+
+// Public shareable profile page (used by the profile tab share link)
+app.get('/u/:username', async (c) => {
+  try {
+    const page = await blogController.buildPublicProfilePage(
+      c.req.param('username'),
+      new URL(c.req.url).origin
+    );
+    return c.body(page.html, page.status, {
+      'Content-Type': 'text/html; charset=UTF-8',
+    });
+  } catch (error) {
+    console.error('[PublicProfilePage] Error:', error);
+    return c.html(
+      '<h1>Something went wrong</h1><p>Please try again.</p>',
+      500
+    );
+  }
+});
+
 // ---------------------------------------------------------------- auth
 const auth = new Hono();
 

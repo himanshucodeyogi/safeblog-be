@@ -61,6 +61,40 @@ app.get('/api/health', (req, res) => {
 // Direct alias for backward-compatible Phase 1 daily prompt
 app.get('/api/blogs/prompts/today', blogController.getLegacyTodayPrompt);
 
+// Latest published Safe Blog mobile build. The app's Help → "Check for
+// Updates" compares `latestVersion` against the installed build.
+const APP_VERSION_INFO = {
+  latestVersion: '2.5.0',
+  minimumVersion: '2.4.0',
+  downloadUrl: '',
+  notes: 'Stealth chat performance, media auto-download preferences and the new privacy guards.',
+};
+app.get('/api/app/version', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  res.status(200).json({
+    ...APP_VERSION_INFO,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Public shareable profile page (used by the profile tab share link)
+app.get('/u/:username', async (req, res) => {
+  try {
+    const baseUrl = blogController.resolvePublicBaseUrl(req);
+    const page = await blogController.buildPublicProfilePage(
+      req.params.username,
+      baseUrl
+    );
+    res.status(page.status).type('html').send(page.html);
+  } catch (error) {
+    console.error('[PublicProfilePage] Error:', error);
+    res
+      .status(500)
+      .type('html')
+      .send('<h1>Something went wrong</h1><p>Please try again.</p>');
+  }
+});
+
 // Modular Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/blogs', blogRoutes);

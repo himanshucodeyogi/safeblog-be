@@ -115,7 +115,7 @@ blog app/
 - **Explore Tab:** Community stories, mood filters (`All`, `Happy`, `Funny`, `Motivated`, `Reflective`, `Calm`, `Grateful`, `Anxious`, `Sad`), tabs (`For You`, `Following`).
 - **Editor:** Character counter (`0 / 30,000`), mood selector chips, *"Save Draft"* and *"Save Entry"* buttons.
 - **Calendar Tab:** Month grid, month review statistics (day streak, days active, entries), daily entry logs.
-- **Profile Tab:** Initials avatar (`KC`), handle, bio, follower counters, share link, and sub-tabs (`Posts`, `Saved`, `Drafts`).
+- **Profile Tab:** Initials avatar (`KC`), handle, bio, follower counters, share link, and sub-tabs (`Posts`, `Saved`, `Drafts`). The share link points at the deployment that served the request (`/u/<username>`) and opens a real public profile page; set `PUBLIC_BLOG_URL` to force a canonical domain.
 
 ### 4. Secret Private Chat (Screenshots 11–14)
 - **Chat Home:** Telegram cerulean blue app bar, archived chats item, circular avatars, mute icons, snippet previews, read ticks, and unread badges.
@@ -145,10 +145,10 @@ npm run test:profile
 ## Running the Project
 
 ### Seeding Dummy Blogs (Explore Feed)
-Populates the Explore feed with dummy public stories across every mood — funny, business, life-meaningful, motivation, healing & happy — written by 4 dummy authors. Idempotent (re-running skips blogs that already exist):
+Populates the Explore feed with exactly **10** dummy public stories across every mood — funny, business, life-meaningful, motivation, healing, happy, calm, grateful & reflective — written by 4 dummy authors. Re-running resets the feed to those 10 (older seeded dummy posts are removed):
 ```bash
-npm run seed        # base seed (users, chat, sample blogs)
-npm run seed:blogs  # 27 dummy stories across all moods
+npm run seed        # base seed (default demo user only)
+npm run seed:blogs  # exactly 10 dummy stories across all moods
 ```
 
 ### Ghost Notifications

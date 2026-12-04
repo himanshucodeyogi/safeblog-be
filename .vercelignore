@@ -1,0 +1,21 @@
+# Only the Express backend is deployed to Vercel.
+# The Flutter app and Astro console are built/deployed separately.
+mobile/
+console/
+
+# Local secrets / generated files
+.env
+.env.*
+!.env.example
+vercel-env-*.txt
+vercel-login.log
+server.log
+*.log
+.dev.vars
+.wrangler/
+.wrangler*
+
+# Cloudflare-only tooling / docs
+wrangler.toml
+deploy-cf-secrets.ps1
+CLOUDFLARE-CUTOVER.md

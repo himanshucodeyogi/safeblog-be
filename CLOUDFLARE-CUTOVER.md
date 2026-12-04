@@ -98,6 +98,9 @@ node test/cf_smoke_test.js https://safeblog-be.<your-subdomain>.workers.dev
 - Verified: `node test/cf_smoke_test.js https://safeblog-be.wearepartnerha.workers.dev`
   → **18/18 passed on production**
 - Secrets set: `MONGODB_URI`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`
+- Optional: set `PUBLIC_BLOG_URL` to your canonical public domain so shared
+  profile links (`/u/<username>`) always use it. If unset, links automatically
+  use the host that served the request.
 - FCM uses the built-in service account in `services/firebase-account.js`
   (no secret needed unless rotating)
 - The APK now points at the Workers URL (`api_config.dart` updated)
