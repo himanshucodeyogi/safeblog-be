@@ -41,7 +41,8 @@ export { SafeBlogDO };
 //       sendMessage, 300ms SSE db-sync poll + staggered secondary queries.
 // v12 = profile status (text / photo / video / video link): /api/chat/status
 //       routes + Status model.
-const DO_INSTANCE_NAME = 'safeblog-app-v12';
+// v13 = status photo cap aligned with the mobile 6 MB picker limit.
+const DO_INSTANCE_NAME = 'safeblog-app-v13';
 
 export default {
   async fetch(request, env) {
