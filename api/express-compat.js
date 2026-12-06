@@ -65,6 +65,9 @@ async function readJsonBody(c, req) {
 }
 
 function buildRes(c, state) {
+  // Response headers set via res.set()/res.type() before send()/json().
+  // Needed for binary responses (e.g. GET /api/media/:id).
+  const headers = {};
   const res = {
     statusCode: 200,
     status(code) {
@@ -73,17 +76,20 @@ function buildRes(c, state) {
     },
     json(obj) {
       state.finished = true;
-      state.response = c.json(obj, res.statusCode);
+      state.response = c.json(obj, res.statusCode, headers);
       return res;
     },
     send(body) {
       state.finished = true;
       if (body === null || body === undefined) {
-        state.response = c.body(null, res.statusCode);
+        state.response = c.body(null, res.statusCode, headers);
       } else if (typeof body === 'string') {
-        state.response = c.body(body, res.statusCode);
+        state.response = c.body(body, res.statusCode, headers);
+      } else if (body instanceof Uint8Array) {
+        // Buffer is a Uint8Array subclass — binary passthrough.
+        state.response = c.body(body, res.statusCode, headers);
       } else {
-        state.response = c.json(body, res.statusCode);
+        state.response = c.json(body, res.statusCode, headers);
       }
       return res;
     },
@@ -91,10 +97,20 @@ function buildRes(c, state) {
       state.finished = true;
       return res;
     },
-    set() {
+    set(name, value) {
+      if (typeof name === 'string' && value !== undefined) {
+        headers[name] = value;
+      }
       return res;
     },
-    header() {
+    header(name, value) {
+      if (typeof name === 'string' && value !== undefined) {
+        headers[name] = value;
+      }
+      return res;
+    },
+    type(value) {
+      if (value) headers['Content-Type'] = value;
       return res;
     },
   };

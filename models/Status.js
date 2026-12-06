@@ -33,10 +33,16 @@ const StatusSchema = new mongoose.Schema(
       maxlength: [500, 'Status text cannot exceed 500 characters'],
       default: '',
     },
-    // data:image/...;base64,... or data:video/...;base64,... (or an https URL).
+    // data:image/...;base64,... or data:video/...;base64,... for legacy rows;
+    // new media is offloaded to GridFS and this holds the served media URL.
     mediaUrl: {
       type: String,
       default: '',
+    },
+    // GridFS object id backing mediaUrl for new photo/video statuses.
+    mediaId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
     },
     mediaMimeType: {
       type: String,

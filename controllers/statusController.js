@@ -5,14 +5,14 @@ const {
   StatusInteraction,
   PrivateChat,
 } = require('../models');
+const mediaService = require('../services/mediaService');
 
 // Public profile fields shown on a status card (same shape as chat contacts).
 const AUTHOR_FIELDS = 'username displayName avatarUrl profileColor emojiStatus';
 
-// Base64 inflates bytes by ~33%, and MongoDB caps one document at 16 MB.
-// These are caps for the ENCODED string, leaving headroom for the other fields.
-const MAX_IMAGE_CHARS = 9 * 1024 * 1024; // ~6.75 MB original image
-const MAX_VIDEO_CHARS = 14 * 1024 * 1024; // ~10.5 MB original video
+// Media (photo / video) is offloaded to MongoDB GridFS by services/mediaService
+// so it no longer counts against the 16 MB per-document BSON limit. The status
+// document stores a signed media URL plus the GridFS object id.
 
 const STATUS_TYPES = ['text', 'image', 'video', 'link'];
 
@@ -205,6 +205,7 @@ exports.upsertMyStatus = async (req, res) => {
       type,
       text,
       mediaUrl: '',
+      mediaId: null,
       mediaMimeType: '',
       fileName: '',
       fileSize: 0,
@@ -239,16 +240,6 @@ exports.upsertMyStatus = async (req, res) => {
         });
       }
 
-      const maxChars = type === 'image' ? MAX_IMAGE_CHARS : MAX_VIDEO_CHARS;
-      if (mediaUrl.length > maxChars) {
-        return res.status(413).json({
-          error:
-            type === 'image'
-              ? 'Photo is too large (max ~6 MB)'
-              : 'Video is too large (max ~10 MB). Try a shorter clip.',
-        });
-      }
-
       const mimeMatch = /^data:([^;,]+)[;,]/.exec(mediaUrl);
       const mediaMimeType = cleanString(
         body.mediaMimeType || (mimeMatch && mimeMatch[1]),
@@ -258,10 +249,43 @@ exports.upsertMyStatus = async (req, res) => {
         return res.status(400).json({ error: 'Media type does not match the status type' });
       }
 
-      update.mediaUrl = mediaUrl;
+      // Offload the base64 payload to GridFS; keep only a signed media URL in
+      // the status document so large files bypass the 16 MB BSON limit.
+      let finalMediaUrl = mediaUrl;
+      let mediaId = null;
+      let fileSize = Math.max(0, Number(body.fileSize) || 0);
+      if (isDataUri) {
+        try {
+          const saved = await mediaService.ingestToGridFs(mediaUrl, {
+            req,
+            filename:
+              cleanString(body.fileName, 200) ||
+              (type === 'image' ? 'status.jpg' : 'status.mp4'),
+            contentType: mediaMimeType || undefined,
+          });
+          if (saved) {
+            finalMediaUrl = saved.url;
+            mediaId = saved.id;
+            if (!fileSize) fileSize = saved.size;
+          }
+        } catch (err) {
+          if (err && err.code === 'MEDIA_TOO_LARGE') {
+            return res.status(413).json({
+              error:
+                type === 'image'
+                  ? 'Photo is too large (max ~20 MB)'
+                  : 'Video is too large (max ~20 MB). Try a shorter clip.',
+            });
+          }
+          throw err;
+        }
+      }
+
+      update.mediaUrl = finalMediaUrl;
+      update.mediaId = mediaId;
       update.mediaMimeType = mediaMimeType || (type === 'image' ? 'image/jpeg' : 'video/mp4');
       update.fileName = cleanString(body.fileName, 200) || (type === 'image' ? 'status.jpg' : 'status.mp4');
-      update.fileSize = Math.max(0, Number(body.fileSize) || 0);
+      update.fileSize = fileSize;
     } else if (type === 'link') {
       const linkUrl = parseHttpUrl(body.linkUrl);
       if (!linkUrl) {
@@ -273,7 +297,7 @@ exports.upsertMyStatus = async (req, res) => {
     }
 
     const existing = await Status.findOne({ user: userId })
-      .select('_id')
+      .select('_id mediaId')
       .lean();
 
     const status = await Status.findOneAndUpdate(
@@ -288,11 +312,16 @@ exports.upsertMyStatus = async (req, res) => {
     ).populate('user', AUTHOR_FIELDS);
 
     // A replaced status is a brand-new status: clear the old audience so the
-    // owner's view count / viewers list cannot leak across statuses.
+    // owner's view count / viewers list cannot leak across statuses, and drop
+    // the previous status's GridFS media.
     if (existing?._id) {
       await Promise.all([
         StatusView.deleteMany({ status: existing._id }),
         StatusInteraction.deleteMany({ status: existing._id }),
+        existing.mediaId &&
+        String(existing.mediaId) !== String(update.mediaId)
+          ? mediaService.remove(existing.mediaId)
+          : Promise.resolve(),
       ]);
     }
 
@@ -314,13 +343,16 @@ exports.upsertMyStatus = async (req, res) => {
 exports.deleteMyStatus = async (req, res) => {
   try {
     const status = await Status.findOne({ user: req.user.userId })
-      .select('_id')
+      .select('_id mediaId')
       .lean();
     await Status.deleteOne({ user: req.user.userId });
     if (status?._id) {
       await Promise.all([
         StatusView.deleteMany({ status: status._id }),
         StatusInteraction.deleteMany({ status: status._id }),
+        status.mediaId
+          ? mediaService.remove(status.mediaId)
+          : Promise.resolve(),
       ]);
     }
     return res.status(200).json({ success: true, message: 'Status removed' });

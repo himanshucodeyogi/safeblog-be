@@ -216,7 +216,7 @@ exports.verifyPin = async (req, res) => {
         success: true,
         mode: 'SECRET',
         route: '/secret/chat',
-        syncAnimationDurationMs: 1500, // Matches PRD: 1.5s fake "Syncing Entries" animation
+        syncAnimationDurationMs: 1500, // Minimum duration of the disguised sync screen (real data sync runs in parallel)
         requiresPin: false,
         token: secretToken,
         decoyToken,

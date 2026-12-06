@@ -7,6 +7,7 @@ const authRoutes = require('../routes/authRoutes');
 const blogRoutes = require('../routes/blogRoutes');
 const blogController = require('../controllers/blogController');
 const chatRoutes = require('../routes/chatRoutes');
+const mediaController = require('../controllers/mediaController');
 const sseService = require('../services/sseService');
 
 const app = express();
@@ -19,11 +20,13 @@ app.use(
     allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Requested-With'],
   })
 );
-// Generous body limits: file/video attachments travel as base64 data URIs
-// inline in the message payload (10 MB raw -> ~14 MB encoded), which must
-// stay under MongoDB's 16 MB per-document limit.
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+// Generous body limits: file/video attachments still arrive as base64 data
+// URIs inline in the request, then the server offloads them to GridFS
+// (services/mediaService.js). 100 MB matches the Cloudflare Workers free-plan
+// request body cap. (Vercel serverless itself caps request bodies at 4.5 MB,
+// so the Cloudflare deployment is the one that can accept large files.)
+app.use(express.json({ limit: '100mb' }));
+app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 
 // Middleware to ensure DB connection before handling requests
 app.use(async (req, res, next) => {
@@ -100,6 +103,11 @@ app.get('/u/:username', async (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/blogs', blogRoutes);
 app.use('/api/chat', chatRoutes);
+
+// GridFS media bytes. Access is granted by a signed token in the `t` query
+// parameter (see services/mediaService.js) rather than the Authorization
+// header, so the app's Image.network / plain GET calls can load it.
+app.get('/api/media/:id', mediaController.serveMedia);
 
 // Internal: cross-node SSE fan-out (called by another backend node right
 // after it persisted a message, so this node's local SSE clients receive it

@@ -20,7 +20,7 @@ App opens to a standard PIN pad.
 
 Entering Blog PIN (e.g., 1234) opens the Decoy Safe Blog.
 
-Entering Safe PIN (e.g., 9999) plays a 1.5s fake "Syncing Entries" animation, then routes to Private Chat.
+Entering Safe PIN (e.g., 9999) shows a "Syncing Entries" screen while conversations, messages and statuses are actually fetched (minimum 1.5s disguise), then routes to Private Chat.
 
 Ghost Notifications (Vercel-Friendly):
 

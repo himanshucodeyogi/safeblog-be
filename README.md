@@ -76,7 +76,7 @@ blog app/
 │   │   │   └── theme_provider.dart   # Riverpod Dark/Light theme state
 │   │   ├── screens/
 │   │   │   ├── lock_screen.dart      # Universal Dual-PIN Gatekeeper PIN pad
-│   │   │   ├── sync_animation_screen.dart # 1.5s Fake "Syncing Entries" screen
+│   │   │   ├── sync_animation_screen.dart # Disguised sync screen (real chat/status fetch)
 │   │   │   ├── decoy/
 │   │   │   │   ├── decoy_main_screen.dart # Decoy Scaffold with bottom nav & FAB
 │   │   │   │   ├── today_tab.dart         # Screenshots 1 & 5
@@ -104,7 +104,7 @@ blog app/
 
 ### 1. Dual-PIN Lock Screen (The Gatekeeper)
 - Entering **Blog PIN** (e.g. `1234`) routes directly to the Decoy Safe Blog.
-- Entering **Safe PIN** (e.g. `9999`) triggers the **1.5s Fake "Syncing Entries" animation**, then smoothly opens the Private Chat.
+- Entering **Safe PIN** (e.g. `9999`) shows the **"Syncing Entries" screen** while conversations, messages and statuses are actually fetched (minimum 1.5s disguise), then smoothly opens the Private Chat.
 - Entering an incorrect PIN shakes the digits with an error.
 
 ### 2. Panic Switch (Quick Escape)

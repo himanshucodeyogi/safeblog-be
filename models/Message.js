@@ -45,6 +45,17 @@ const MessageSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    // GridFS object ids backing imageUrl / fileUrl once a large inline base64
+    // attachment is offloaded to GridFS (see services/mediaService.js). Kept so
+    // the bytes can be deleted when the message is deleted.
+    imageMediaId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    fileMediaId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
     // Original file name (e.g. "report.pdf") — shown in the chat bubble
     fileName: {
       type: String,

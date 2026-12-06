@@ -18,6 +18,7 @@ const authController = require('../controllers/authController');
 const blogController = require('../controllers/blogController');
 const chatController = require('../controllers/chatController');
 const statusController = require('../controllers/statusController');
+const mediaController = require('../controllers/mediaController');
 const sseService = require('../services/sseService');
 const {
   authenticateToken,
@@ -99,6 +100,12 @@ app.get('/u/:username', async (c) => {
     );
   }
 });
+
+// --------------------------------------------------- media (GridFS bytes)
+// Public-but-signed: access is granted by the HMAC token in the `t` query
+// parameter (see services/mediaService.js), not the Authorization header, so
+// Image.network / plain GET calls from the app can render the file.
+app.get('/api/media/:id', handler(mediaController.serveMedia));
 
 // --------------------------------------------------- internal: SSE fan-out
 // Called by ANOTHER backend node right after it persisted a message, so this

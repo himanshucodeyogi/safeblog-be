@@ -11,6 +11,7 @@ const fcmService = require('../services/fcmService');
 const gifService = require('../services/gifService');
 const presenceService = require('../services/presenceService');
 const fanoutService = require('../services/fanoutService');
+const mediaService = require('../services/mediaService');
 
 // Telegram-style profile palette (must stay in sync with the Flutter app).
 const PROFILE_COLOR_KEYS = [
@@ -326,10 +327,23 @@ exports.syncDelta = async (req, res) => {
 
     if (chatIds.length > 0) {
       // Purge expired self-destructing messages across user's chats
-      await Message.deleteMany({
+      const expiredRows = await Message.find({
         chatId: { $in: chatIds },
         expiresAt: { $ne: null, $lt: now },
-      });
+      })
+        .select('imageMediaId fileMediaId')
+        .lean();
+      if (expiredRows.length > 0) {
+        await Message.deleteMany({
+          chatId: { $in: chatIds },
+          expiresAt: { $ne: null, $lt: now },
+        });
+        await mediaService.removeMany(
+          expiredRows
+            .flatMap((m) => [m.imageMediaId, m.fileMediaId])
+            .filter(Boolean)
+        );
+      }
 
       if (hasValidSince) {
         // 1s overlap prevents missing writes that occurred in the same millisecond
@@ -620,7 +634,7 @@ exports.getMessages = async (req, res) => {
   try {
     const { chatId } = req.params;
     const userId = req.user.userId;
-    const { limit = 50, before, since } = req.query;
+    const { limit = 50, before, since, markRead = 'true' } = req.query;
 
     const chat = await PrivateChat.findById(chatId);
     if (!chat) {
@@ -635,11 +649,22 @@ exports.getMessages = async (req, res) => {
       return res.status(403).json({ error: 'Access denied to this conversation' });
     }
 
-    // Auto-purge any expired self-destructing messages
-    await Message.deleteMany({
+    // Auto-purge any expired self-destructing messages (and their GridFS media)
+    const expiredRows = await Message.find({
       chatId,
       expiresAt: { $ne: null, $lt: new Date() },
-    });
+    })
+      .select('imageMediaId fileMediaId')
+      .lean();
+    if (expiredRows.length > 0) {
+      await Message.deleteMany({
+        chatId,
+        expiresAt: { $ne: null, $lt: new Date() },
+      });
+      await mediaService.removeMany(
+        expiredRows.flatMap((m) => [m.imageMediaId, m.fileMediaId]).filter(Boolean)
+      );
+    }
 
     const messageQuery = { chatId };
     let chronological;
@@ -675,12 +700,13 @@ exports.getMessages = async (req, res) => {
       chronological = descMessages.reverse();
     }
 
-    // Mark unread messages received from the other user as read
+    // Mark unread messages received from the other user as read.
+    // Export / preview callers can pass markRead=false to keep unread state.
     const unreadMessageIds = chronological
       .filter((m) => m.senderId.toString() !== userId.toString() && !m.isRead)
       .map((m) => m._id);
 
-    if (unreadMessageIds.length > 0) {
+    if (markRead !== 'false' && unreadMessageIds.length > 0) {
       const readNow = new Date();
       await Message.updateMany(
         { _id: { $in: unreadMessageIds } },
@@ -893,15 +919,58 @@ exports.sendMessage = async (req, res) => {
       expiresAt = new Date(Date.now() + chat.selfDestructTimer * 1000);
     }
 
+    // Offload any inline base64 attachment to GridFS so multi-MB media no
+    // longer counts against MongoDB's 16 MB per-document limit. The message
+    // keeps a signed media URL; the raw bytes live in the media.* collections.
+    let finalImageUrl = imageUrl || null;
+    let finalFileUrl = fileUrl || null;
+    let imageMediaId = null;
+    let fileMediaId = null;
+    let finalFileSize = fileSize != null ? Number(fileSize) : null;
+    try {
+      if (mediaService.isDataUri(finalImageUrl)) {
+        const savedImage = await mediaService.ingestToGridFs(finalImageUrl, {
+          req,
+          filename:
+            fileName || (messageType === 'gif' ? 'animation.gif' : 'photo.jpg'),
+        });
+        if (savedImage) {
+          finalImageUrl = savedImage.url;
+          imageMediaId = savedImage.id;
+        }
+      }
+      if (mediaService.isDataUri(finalFileUrl)) {
+        const savedFile = await mediaService.ingestToGridFs(finalFileUrl, {
+          req,
+          filename: fileName || 'document',
+          contentType: fileMimeType || undefined,
+        });
+        if (savedFile) {
+          finalFileUrl = savedFile.url;
+          fileMediaId = savedFile.id;
+          if (finalFileSize == null) finalFileSize = savedFile.size;
+        }
+      }
+    } catch (err) {
+      if (err && err.code === 'MEDIA_TOO_LARGE') {
+        return res.status(413).json({
+          error: 'That file is too large. Please choose a smaller file.',
+        });
+      }
+      throw err;
+    }
+
     const message = await Message.create({
       chatId,
       senderId,
       text: trimmedText || (messageType === 'voice' ? `🎤 Voice message (${voiceDuration || 2}s)` : ''),
-      imageUrl: imageUrl || null,
-      fileUrl: fileUrl || null,
+      imageUrl: finalImageUrl,
+      fileUrl: finalFileUrl,
       fileName: fileName || null,
-      fileSize: fileSize != null ? Number(fileSize) : null,
+      fileSize: finalFileSize,
       fileMimeType: fileMimeType || null,
+      imageMediaId,
+      fileMediaId,
       messageType,
       voiceDuration: Number(voiceDuration) || 0,
       replyTo: mongoose.Types.ObjectId.isValid(replyTo) ? replyTo : null,
@@ -931,9 +1000,9 @@ exports.sendMessage = async (req, res) => {
       preview = '🎤 Voice message';
     } else if (messageType === 'gif') {
       preview = trimmedText ? '🎞 ' + trimmedText : '🎞 GIF';
-    } else if (imageUrl) {
+    } else if (finalImageUrl) {
       preview = trimmedText ? '📷 ' + trimmedText : '📷 Photo';
-    } else if (fileUrl) {
+    } else if (finalFileUrl) {
       const fName = fileName || 'Document';
       preview = trimmedText ? '📎 ' + trimmedText : '📎 ' + fName;
     }
@@ -1709,7 +1778,13 @@ exports.clearChatHistory = async (req, res) => {
     }
 
     // Delete all messages in this conversation
+    const mediaRows = await Message.find({ chatId })
+      .select('imageMediaId fileMediaId')
+      .lean();
     const result = await Message.deleteMany({ chatId });
+    await mediaService.removeMany(
+      mediaRows.flatMap((m) => [m.imageMediaId, m.fileMediaId]).filter(Boolean)
+    );
 
     // Reset preview & record clear tombstone for local-first mobile sync
     chat.lastMessage = null;
@@ -1752,7 +1827,13 @@ exports.deleteConversation = async (req, res) => {
     }
 
     // Delete all messages and conversation
+    const mediaRows = await Message.find({ chatId })
+      .select('imageMediaId fileMediaId')
+      .lean();
     await Message.deleteMany({ chatId });
+    await mediaService.removeMany(
+      mediaRows.flatMap((m) => [m.imageMediaId, m.fileMediaId]).filter(Boolean)
+    );
     await PrivateChat.findByIdAndDelete(chatId);
 
     res.status(200).json({
@@ -1932,7 +2013,12 @@ exports.deleteMessage = async (req, res) => {
     if (!msg) return res.status(404).json({ error: 'Message not found' });
 
     const chatId = msg.chatId;
+    const mediaIds = [msg.imageMediaId, msg.fileMediaId].filter(Boolean);
     await Message.findByIdAndDelete(messageId);
+    // Best-effort: drop the GridFS bytes backing this message's attachment.
+    if (mediaIds.length > 0) {
+      await mediaService.removeMany(mediaIds);
+    }
 
     // Update conversation if needed
     const lastRemaining = await Message.findOne({ chatId }).sort({ timestamp: -1 });
