@@ -1,5 +1,10 @@
 const mongoose = require('mongoose');
-const { Status, PrivateChat } = require('../models');
+const {
+  Status,
+  StatusView,
+  StatusInteraction,
+  PrivateChat,
+} = require('../models');
 
 // Public profile fields shown on a status card (same shape as chat contacts).
 const AUTHOR_FIELDS = 'username displayName avatarUrl profileColor emojiStatus';
@@ -48,11 +53,8 @@ function youtubeThumbnail(url) {
   return '';
 }
 
-function authorFromStatus(status) {
-  const user = status.user;
-  if (!user || !user._id) {
-    return null;
-  }
+function publicUser(user) {
+  if (!user || !user._id) return null;
   return {
     id: user._id,
     username: user.username || '',
@@ -61,6 +63,41 @@ function authorFromStatus(status) {
     profileColor: user.profileColor || '',
     emojiStatus: user.emojiStatus || '',
   };
+}
+
+function authorFromStatus(status) {
+  return publicUser(status.user);
+}
+
+/** Snapshot text embedded in a status reaction/comment chat message. */
+function statusPreviewText(status) {
+  if (!status) return '';
+  const caption = (status.text || '').trim();
+  let raw;
+  if (status.type === 'image' || status.type === 'video') {
+    raw = caption || (status.type === 'image' ? 'Photo' : 'Video');
+  } else if (status.type === 'link') {
+    raw =
+      (status.linkTitle || '').trim() ||
+      caption ||
+      (status.linkUrl || '').trim() ||
+      'Video link';
+  } else {
+    raw = caption || 'Text status';
+  }
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  return clean.length > 100 ? `${clean.slice(0, 100)}…` : clean;
+}
+
+async function hasPrivateChatWith(userA, userB) {
+  if (!userA || !userB) return false;
+  if (userA.toString() === userB.toString()) return true;
+  const chat = await PrivateChat.findOne({
+    participants: { $all: [userA, userB], $size: 2 },
+  })
+    .select('_id')
+    .lean();
+  return Boolean(chat);
 }
 
 function serializeStatus(status) {
@@ -75,6 +112,7 @@ function serializeStatus(status) {
     mediaMimeType: status.mediaMimeType || '',
     fileName: status.fileName || '',
     fileSize: status.fileSize || 0,
+    viewCount: Number(status.viewCount) || 0,
     linkUrl: status.linkUrl || '',
     linkTitle: status.linkTitle || '',
     linkThumbnailUrl: status.linkThumbnailUrl || '',
@@ -139,6 +177,7 @@ exports.upsertMyStatus = async (req, res) => {
       mediaMimeType: '',
       fileName: '',
       fileSize: 0,
+      viewCount: 0,
       linkUrl: '',
       linkTitle: '',
       linkThumbnailUrl: '',
@@ -201,6 +240,10 @@ exports.upsertMyStatus = async (req, res) => {
       update.linkThumbnailUrl = youtubeThumbnail(linkUrl);
     }
 
+    const existing = await Status.findOne({ user: userId })
+      .select('_id')
+      .lean();
+
     const status = await Status.findOneAndUpdate(
       { user: userId },
       update,
@@ -211,6 +254,15 @@ exports.upsertMyStatus = async (req, res) => {
         runValidators: true,
       }
     ).populate('user', AUTHOR_FIELDS);
+
+    // A replaced status is a brand-new status: clear the old audience so the
+    // owner's view count / viewers list cannot leak across statuses.
+    if (existing?._id) {
+      await Promise.all([
+        StatusView.deleteMany({ status: existing._id }),
+        StatusInteraction.deleteMany({ status: existing._id }),
+      ]);
+    }
 
     return res.status(200).json({
       success: true,
@@ -229,7 +281,16 @@ exports.upsertMyStatus = async (req, res) => {
  */
 exports.deleteMyStatus = async (req, res) => {
   try {
+    const status = await Status.findOne({ user: req.user.userId })
+      .select('_id')
+      .lean();
     await Status.deleteOne({ user: req.user.userId });
+    if (status?._id) {
+      await Promise.all([
+        StatusView.deleteMany({ status: status._id }),
+        StatusInteraction.deleteMany({ status: status._id }),
+      ]);
+    }
     return res.status(200).json({ success: true, message: 'Status removed' });
   } catch (error) {
     console.error('[StatusController.deleteMyStatus] Error:', error);
@@ -297,6 +358,157 @@ exports.getUserStatus = async (req, res) => {
     });
   } catch (error) {
     console.error('[StatusController.getUserStatus] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * GET /api/chat/status/id/:statusId
+ * A status by its id. Used by status reaction/comment chat bubbles so the
+ * exact status can be reopened even after the owner posts a newer one.
+ */
+exports.getStatusById = async (req, res) => {
+  try {
+    const { statusId } = req.params;
+    if (!isValidObjectId(statusId)) {
+      return res.status(400).json({ error: 'Invalid status id' });
+    }
+
+    const status = await Status.findById(statusId).populate(
+      'user',
+      AUTHOR_FIELDS
+    );
+    if (!status) {
+      return res.status(404).json({ error: 'Status no longer available' });
+    }
+
+    const ownerId = status.user?._id || status.user;
+    const allowed = await hasPrivateChatWith(ownerId, req.user.userId);
+    if (!allowed) {
+      return res.status(403).json({ error: 'Access denied to this status' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      status: serializeStatus(status),
+    });
+  } catch (error) {
+    console.error('[StatusController.getStatusById] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * POST /api/chat/status/:statusId/view
+ * Record that the signed-in user opened a status. Repeated opens are
+ * idempotent; the owner's viewCount is incremented only on the first view.
+ */
+exports.recordStatusView = async (req, res) => {
+  try {
+    const { statusId } = req.params;
+    if (!isValidObjectId(statusId)) {
+      return res.status(400).json({ error: 'Invalid status id' });
+    }
+
+    const status = await Status.findById(statusId).select('user viewCount');
+    if (!status) {
+      return res.status(404).json({ error: 'Status no longer available' });
+    }
+
+    const viewerId = req.user.userId;
+    if (status.user.toString() === viewerId.toString()) {
+      return res.status(200).json({
+        success: true,
+        viewCount: Number(status.viewCount) || 0,
+      });
+    }
+
+    const allowed = await hasPrivateChatWith(status.user, viewerId);
+    if (!allowed) {
+      return res.status(403).json({ error: 'Access denied to this status' });
+    }
+
+    const result = await StatusView.updateOne(
+      { status: status._id, viewer: viewerId },
+      { $setOnInsert: { viewedAt: new Date() } },
+      { upsert: true }
+    );
+
+    let viewCount = Number(status.viewCount) || 0;
+    if (result.upsertedCount > 0) {
+      const updated = await Status.findByIdAndUpdate(
+        status._id,
+        { $inc: { viewCount: 1 } },
+        { new: true }
+      )
+        .select('viewCount')
+        .lean();
+      viewCount = Number(updated?.viewCount) || viewCount + 1;
+    }
+
+    return res.status(200).json({ success: true, viewCount });
+  } catch (error) {
+    console.error('[StatusController.recordStatusView] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * GET /api/chat/status/:statusId/viewers
+ * Owner-only audience list: viewers plus everyone who reacted/commented.
+ */
+exports.getStatusViewers = async (req, res) => {
+  try {
+    const { statusId } = req.params;
+    if (!isValidObjectId(statusId)) {
+      return res.status(400).json({ error: 'Invalid status id' });
+    }
+
+    const status = await Status.findById(statusId).select('user viewCount');
+    if (!status) {
+      return res.status(404).json({ error: 'Status no longer available' });
+    }
+    if (status.user.toString() !== req.user.userId.toString()) {
+      return res.status(403).json({ error: 'Only the owner can see viewers' });
+    }
+
+    const [viewerDocs, interactionDocs] = await Promise.all([
+      StatusView.find({ status: status._id })
+        .populate('viewer', AUTHOR_FIELDS)
+        .sort({ viewedAt: -1 })
+        .limit(300)
+        .lean(),
+      StatusInteraction.find({ status: status._id })
+        .populate('user', AUTHOR_FIELDS)
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .lean(),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      viewCount: Number(status.viewCount) || 0,
+      viewers: viewerDocs
+        .map((row) => ({
+          id: row._id,
+          user: publicUser(row.viewer),
+          viewedAt: row.viewedAt,
+        }))
+        .filter((row) => row.user),
+      interactions: interactionDocs
+        .map((row) => ({
+          id: row._id,
+          type: row.type,
+          emoji: row.emoji || '',
+          comment: row.comment || '',
+          messageId: row.message,
+          user: publicUser(row.user),
+          createdAt: row.createdAt,
+        }))
+        .filter((row) => row.user),
+    });
+  } catch (error) {
+    console.error('[StatusController.getStatusViewers] Error:', error);
     return res.status(500).json({ error: error.message });
   }
 };

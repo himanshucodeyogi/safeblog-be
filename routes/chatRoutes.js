@@ -31,6 +31,9 @@ router.put('/status/me', statusController.upsertMyStatus);
 router.delete('/status/me', statusController.deleteMyStatus);
 router.get('/status/feed', statusController.getStatusFeed);
 router.get('/status/user/:userId', statusController.getUserStatus);
+router.get('/status/id/:statusId', statusController.getStatusById);
+router.post('/status/:statusId/view', statusController.recordStatusView);
+router.get('/status/:statusId/viewers', statusController.getStatusViewers);
 
 // Real GIF search (Giphy/Tenor proxy; see services/gifService.js)
 router.get('/gifs', chatController.getGifs);

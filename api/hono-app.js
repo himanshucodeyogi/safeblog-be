@@ -207,6 +207,9 @@ chat.put('/status/me', handler(statusController.upsertMyStatus));
 chat.delete('/status/me', handler(statusController.deleteMyStatus));
 chat.get('/status/feed', handler(statusController.getStatusFeed));
 chat.get('/status/user/:userId', handler(statusController.getUserStatus));
+chat.get('/status/id/:statusId', handler(statusController.getStatusById));
+chat.post('/status/:statusId/view', handler(statusController.recordStatusView));
+chat.get('/status/:statusId/viewers', handler(statusController.getStatusViewers));
 
   // Real GIF search (Giphy/Tenor proxy; see services/gifService.js)
   chat.get('/gifs', handler(chatController.getGifs));

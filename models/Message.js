@@ -121,6 +121,42 @@ const MessageSchema = new mongoose.Schema(
     },
     // Emoji reactions (Matches the heart reaction emoji on chat bubbles in UI screenshots)
     reactions: [MessageReactionSchema],
+    // Status interaction context: when someone reacts to / comments on a
+    // profile status, the chat message carries the exact status reference so
+    // tapping the bubble can reopen that status.
+    statusId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Status',
+      default: null,
+      index: true,
+    },
+    statusAction: {
+      type: String,
+      enum: ['reaction', 'comment'],
+      default: null,
+    },
+    statusReaction: {
+      type: String,
+      default: '',
+      maxlength: 10,
+    },
+    statusComment: {
+      type: String,
+      default: '',
+      maxlength: 500,
+    },
+    // Snapshot of the status caption/type, so the bubble stays readable even
+    // after the status is replaced or removed.
+    statusPreview: {
+      type: String,
+      default: '',
+      maxlength: 200,
+    },
+    statusType: {
+      type: String,
+      default: '',
+      maxlength: 20,
+    },
     timestamp: {
       type: Date,
       default: Date.now,

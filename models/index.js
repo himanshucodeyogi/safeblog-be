@@ -5,6 +5,8 @@ const BlogNotification = require('./BlogNotification');
 const PrivateChat = require('./PrivateChat');
 const Message = require('./Message');
 const Status = require('./Status');
+const StatusView = require('./StatusView');
+const StatusInteraction = require('./StatusInteraction');
 
 module.exports = {
   User,
@@ -21,4 +23,8 @@ module.exports = {
   Messages: Message,
   Status,
   Statuses: Status,
+  StatusView,
+  StatusViews: StatusView,
+  StatusInteraction,
+  StatusInteractions: StatusInteraction,
 };

@@ -11,7 +11,7 @@
  */
 const http = require('http');
 const app = require('../api/index');
-const { User, PrivateChat, Status } = require('../models');
+const { User, PrivateChat, Status, StatusView, StatusInteraction, Message } = require('../models');
 
 async function runTests() {
   const server = http.createServer(app);
@@ -193,7 +193,80 @@ async function runTests() {
       throw new Error(`video status failed: ${JSON.stringify(video.data)}`);
     }
 
-    console.log('[Test 8] Validation...');
+    console.log('[Test 8] Views, viewers and status interactions...');
+    const bobStatusId = video.data.status?.id;
+    if (!bobStatusId) {
+      throw new Error('video status id missing');
+    }
+
+    const firstView = await fetchJson(
+      `/api/chat/status/${bobStatusId}/view`,
+      { method: 'POST', headers: authA }
+    );
+    if (firstView.status !== 200 || firstView.data.viewCount !== 1) {
+      throw new Error(`first view failed: ${JSON.stringify(firstView.data)}`);
+    }
+
+    const repeatView = await fetchJson(
+      `/api/chat/status/${bobStatusId}/view`,
+      { method: 'POST', headers: authA }
+    );
+    if (repeatView.status !== 200 || repeatView.data.viewCount !== 1) {
+      throw new Error(`repeat view must be idempotent: ${JSON.stringify(repeatView.data)}`);
+    }
+
+    const forbiddenViewers = await fetchJson(
+      `/api/chat/status/${bobStatusId}/viewers`,
+      { headers: authA }
+    );
+    if (forbiddenViewers.status !== 403) {
+      throw new Error(`non-owner viewers should be 403, got ${forbiddenViewers.status}`);
+    }
+
+    const interactionMessage = await fetchJson('/api/chat/messages', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        chatId: conv.data.conversation._id,
+        text: '❤️ Reacted to your status: "A test clip"',
+        statusId: bobStatusId,
+        statusAction: 'reaction',
+        statusReaction: '❤️',
+      }),
+    });
+    if (
+      interactionMessage.status !== 201 ||
+      interactionMessage.data.message?.statusId !== bobStatusId ||
+      interactionMessage.data.message?.statusAction !== 'reaction'
+    ) {
+      throw new Error(
+        `status reaction message failed: ${JSON.stringify(interactionMessage.data)}`
+      );
+    }
+
+    const viewers = await fetchJson(
+      `/api/chat/status/${bobStatusId}/viewers`,
+      { headers: authB }
+    );
+    if (
+      viewers.status !== 200 ||
+      viewers.data.viewCount !== 1 ||
+      !(viewers.data.viewers || []).some((row) => row.user?.id === loginA.user.id) ||
+      !(viewers.data.interactions || []).some(
+        (row) => row.user?.id === loginA.user.id && row.type === 'reaction'
+      )
+    ) {
+      throw new Error(`viewers payload failed: ${JSON.stringify(viewers.data)}`);
+    }
+
+    const reopened = await fetchJson(`/api/chat/status/id/${bobStatusId}`, {
+      headers: authB,
+    });
+    if (reopened.status !== 200 || reopened.data.status?.id !== bobStatusId) {
+      throw new Error(`status by id failed: ${JSON.stringify(reopened.data)}`);
+    }
+
+    console.log('[Test 9] Validation...');
     const badType = await fetchJson('/api/chat/status/me', {
       method: 'PUT',
       headers: authA,
@@ -221,7 +294,7 @@ async function runTests() {
       throw new Error(`bad link should be 400, got ${badLink.status}`);
     }
 
-    console.log('[Test 9] Delete status...');
+    console.log('[Test 10] Delete status...');
     const removed = await fetchJson('/api/chat/status/me', {
       method: 'DELETE',
       headers: authB,
@@ -242,6 +315,13 @@ async function runTests() {
     const emails = [userA.email, userB.email];
     const users = await User.find({ email: { $in: emails } }).select('_id');
     const ids = users.map((user) => user._id);
+    const statuses = await Status.find({ user: { $in: ids } }).select('_id');
+    const statusIds = statuses.map((status) => status._id);
+    const chats = await PrivateChat.find({ participants: { $in: ids } }).select('_id');
+    const chatIds = chats.map((chat) => chat._id);
+    await StatusView.deleteMany({ status: { $in: statusIds } });
+    await StatusInteraction.deleteMany({ status: { $in: statusIds } });
+    await Message.deleteMany({ chatId: { $in: chatIds } });
     await Status.deleteMany({ user: { $in: ids } });
     await PrivateChat.deleteMany({ participants: { $in: ids } });
     await User.deleteMany({ _id: { $in: ids } });

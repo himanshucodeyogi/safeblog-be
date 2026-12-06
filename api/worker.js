@@ -42,7 +42,9 @@ export { SafeBlogDO };
 // v12 = profile status (text / photo / video / video link): /api/chat/status
 //       routes + Status model.
 // v13 = status photo cap aligned with the mobile 6 MB picker limit.
-const DO_INSTANCE_NAME = 'safeblog-app-v13';
+// v14 = status views: view count, viewers list, and reaction/comment context
+//       attached to chat messages (StatusView / StatusInteraction models).
+const DO_INSTANCE_NAME = 'safeblog-app-v14';
 
 export default {
   async fetch(request, env) {

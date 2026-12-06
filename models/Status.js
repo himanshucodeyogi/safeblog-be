@@ -52,6 +52,12 @@ const StatusSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    // Unique viewers of this status. Reset whenever the status is replaced.
+    viewCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     linkUrl: {
       type: String,
       default: '',

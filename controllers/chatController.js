@@ -1,5 +1,11 @@
 const mongoose = require('mongoose');
-const { PrivateChat, Message, User } = require('../models');
+const {
+  PrivateChat,
+  Message,
+  User,
+  Status,
+  StatusInteraction,
+} = require('../models');
 const sseService = require('../services/sseService');
 const fcmService = require('../services/fcmService');
 const gifService = require('../services/gifService');
@@ -16,6 +22,26 @@ const USER_PUBLIC_FIELDS =
 
 const REPLY_POPULATE_FIELDS =
   'text senderId imageUrl messageType fileName fileMimeType voiceDuration';
+
+/** Snapshot text for a status reaction/comment chat bubble. */
+function statusPreviewForMessage(status) {
+  if (!status) return '';
+  const caption = (status.text || '').trim();
+  let raw;
+  if (status.type === 'image' || status.type === 'video') {
+    raw = caption || (status.type === 'image' ? 'Photo' : 'Video');
+  } else if (status.type === 'link') {
+    raw =
+      (status.linkTitle || '').trim() ||
+      caption ||
+      (status.linkUrl || '').trim() ||
+      'Video link';
+  } else {
+    raw = caption || 'Text status';
+  }
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  return clean.length > 100 ? `${clean.slice(0, 100)}…` : clean;
+}
 
 /**
  * Telegram-style LOCAL contact customization lookup: the override THIS viewer
@@ -753,6 +779,10 @@ exports.sendMessage = async (req, res) => {
       messageType = 'text',
       voiceDuration = 0,
       clientMessageId,
+      statusId,
+      statusAction,
+      statusReaction,
+      statusComment,
     } = req.body;
 
     const trimmedText = typeof text === 'string' ? text.trim() : '';
@@ -777,6 +807,64 @@ exports.sendMessage = async (req, res) => {
     );
     if (!isParticipant) {
       return res.status(403).json({ error: 'Not authorized in this conversation' });
+    }
+
+    const recipientId = chat.participants.find(
+      (p) => p.toString() !== senderId.toString()
+    );
+    const recipientIdStr = recipientId ? recipientId.toString() : '';
+
+    // Optional status context: a reaction/comment on the OTHER participant's
+    // profile status. The chat message keeps the status id so tapping the
+    // bubble can reopen that exact status.
+    let statusContext = null;
+    if (statusId || statusAction) {
+      if (!statusId || !mongoose.Types.ObjectId.isValid(statusId)) {
+        return res.status(400).json({ error: 'A valid statusId is required' });
+      }
+
+      const status = await Status.findById(statusId);
+      if (!status) {
+        return res.status(404).json({ error: 'Status no longer available' });
+      }
+      if (!recipientId || status.user.toString() !== recipientId.toString()) {
+        return res.status(403).json({
+          error: 'You can only react to the other person\'s status',
+        });
+      }
+
+      const action =
+        typeof statusAction === 'string'
+          ? statusAction.trim().toLowerCase()
+          : '';
+      if (action !== 'reaction' && action !== 'comment') {
+        return res.status(400).json({
+          error: 'statusAction must be either reaction or comment',
+        });
+      }
+
+      const emoji =
+        typeof statusReaction === 'string' ? statusReaction.trim() : '';
+      const comment =
+        typeof statusComment === 'string' ? statusComment.trim() : '';
+
+      if (action === 'reaction' && (!emoji || emoji.length > 10)) {
+        return res.status(400).json({
+          error: 'A valid reaction emoji is required',
+        });
+      }
+      if (action === 'comment' && (!comment || comment.length > 500)) {
+        return res.status(400).json({
+          error: 'A comment between 1 and 500 characters is required',
+        });
+      }
+
+      statusContext = {
+        status,
+        action,
+        emoji: action === 'reaction' ? emoji : '',
+        comment: action === 'comment' ? comment : '',
+      };
     }
 
     // Idempotency check for multi-server failover retries
@@ -818,6 +906,14 @@ exports.sendMessage = async (req, res) => {
       voiceDuration: Number(voiceDuration) || 0,
       replyTo: mongoose.Types.ObjectId.isValid(replyTo) ? replyTo : null,
       clientMessageId: cleanClientMsgId,
+      statusId: statusContext ? statusContext.status._id : null,
+      statusAction: statusContext ? statusContext.action : null,
+      statusReaction: statusContext ? statusContext.emoji : '',
+      statusComment: statusContext ? statusContext.comment : '',
+      statusPreview: statusContext
+        ? statusPreviewForMessage(statusContext.status)
+        : '',
+      statusType: statusContext ? statusContext.status.type : '',
       isRead: false,
       timestamp: new Date(),
       expiresAt,
@@ -830,11 +926,6 @@ exports.sendMessage = async (req, res) => {
     // full-document save of a stale doc would either overwrite the other
     // participant's write or fail with a mongoose VersionError (which the
     // client would then retry — doubling send latency).
-    const recipientId = chat.participants.find(
-      (p) => p.toString() !== senderId.toString()
-    );
-    const recipientIdStr = recipientId ? recipientId.toString() : '';
-
     let preview = trimmedText;
     if (messageType === 'voice') {
       preview = '🎤 Voice message';
@@ -865,6 +956,22 @@ exports.sendMessage = async (req, res) => {
       chatUpdate.$inc = { [`unreadCounts.${recipientIdStr}`]: 1 };
     }
 
+    // Record the status interaction alongside the chat metadata update. A
+    // failure here must never block the actual chat message.
+    const interactionTask = statusContext
+      ? StatusInteraction.create({
+          status: statusContext.status._id,
+          user: senderId,
+          type: statusContext.action,
+          emoji: statusContext.emoji,
+          comment: statusContext.comment,
+          message: message._id,
+        }).catch((err) => {
+          console.error('[StatusInteraction.create] Error:', err.message);
+          return null;
+        })
+      : Promise.resolve(null);
+
     // Only populate replyTo when the message actually replies to something,
     // and run it concurrently with the chat metadata update to cut latency.
     const [populatedMessage] = await Promise.all([
@@ -872,6 +979,7 @@ exports.sendMessage = async (req, res) => {
         ? message.populate('replyTo', REPLY_POPULATE_FIELDS)
         : Promise.resolve(message),
       PrivateChat.updateOne({ _id: chat._id }, chatUpdate),
+      interactionTask,
     ]);
 
     // Broadcast in real-time via SSE to participants (0ms in-memory push)
