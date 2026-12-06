@@ -6,7 +6,7 @@ const AUTHOR_FIELDS = 'username displayName avatarUrl profileColor emojiStatus';
 
 // Base64 inflates bytes by ~33%, and MongoDB caps one document at 16 MB.
 // These are caps for the ENCODED string, leaving headroom for the other fields.
-const MAX_IMAGE_CHARS = 8 * 1024 * 1024; // ~6 MB original image
+const MAX_IMAGE_CHARS = 9 * 1024 * 1024; // ~6.75 MB original image
 const MAX_VIDEO_CHARS = 14 * 1024 * 1024; // ~10.5 MB original video
 
 const STATUS_TYPES = ['text', 'image', 'video', 'link'];
