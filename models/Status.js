@@ -58,6 +58,13 @@ const StatusSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    // Statuses expire 24 hours after they are posted, like Telegram/WhatsApp.
+    // Every read filters on this field, and Mongo's TTL monitor physically
+    // removes the document shortly after it passes.
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
+    },
     linkUrl: {
       type: String,
       default: '',
@@ -84,5 +91,7 @@ const StatusSchema = new mongoose.Schema(
 );
 
 StatusSchema.index({ updatedAt: -1 });
+// TTL index: Mongo deletes the status shortly after its 24-hour window ends.
+StatusSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 module.exports = mongoose.models.Status || mongoose.model('Status', StatusSchema);

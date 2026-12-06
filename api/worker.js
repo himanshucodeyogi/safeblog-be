@@ -44,7 +44,8 @@ export { SafeBlogDO };
 // v13 = status photo cap aligned with the mobile 6 MB picker limit.
 // v14 = status views: view count, viewers list, and reaction/comment context
 //       attached to chat messages (StatusView / StatusInteraction models).
-const DO_INSTANCE_NAME = 'safeblog-app-v14';
+// v15 = 24-hour status expiry (expiresAt + TTL indexes).
+const DO_INSTANCE_NAME = 'safeblog-app-v15';
 
 export default {
   async fetch(request, env) {

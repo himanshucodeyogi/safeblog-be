@@ -966,6 +966,16 @@ exports.sendMessage = async (req, res) => {
           emoji: statusContext.emoji,
           comment: statusContext.comment,
           message: message._id,
+          expiresAt:
+            statusContext.status.expiresAt ||
+            new Date(
+              new Date(
+                statusContext.status.updatedAt ||
+                  statusContext.status.createdAt ||
+                  Date.now()
+              ).getTime() +
+                24 * 60 * 60 * 1000
+            ),
         }).catch((err) => {
           console.error('[StatusInteraction.create] Error:', err.message);
           return null;

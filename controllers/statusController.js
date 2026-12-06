@@ -16,6 +16,9 @@ const MAX_VIDEO_CHARS = 14 * 1024 * 1024; // ~10.5 MB original video
 
 const STATUS_TYPES = ['text', 'image', 'video', 'link'];
 
+// A status lives for exactly 24 hours, then disappears for everyone.
+const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
+
 function cleanString(value, maxLength) {
   const str = value === undefined || value === null ? '' : String(value).trim();
   return maxLength ? str.slice(0, maxLength) : str;
@@ -118,7 +121,33 @@ function serializeStatus(status) {
     linkThumbnailUrl: status.linkThumbnailUrl || '',
     createdAt: status.createdAt,
     updatedAt: status.updatedAt,
+    expiresAt: statusExpiresAt(status),
     author,
+  };
+}
+
+/** The status expiry, with a safe fallback for rows created before expiry. */
+function statusExpiresAt(status) {
+  if (!status) return null;
+  if (status.expiresAt) return status.expiresAt;
+  const base = status.updatedAt || status.createdAt || new Date();
+  return new Date(new Date(base).getTime() + STATUS_TTL_MS);
+}
+
+/**
+ * Mongo filter that only matches statuses inside their 24-hour window.
+ * `expiresAt: null` also matches rows created before the expiry field existed,
+ * so those keep working for the remainder of their own 24 hours.
+ */
+function activeStatusFilter(base = {}) {
+  const now = new Date();
+  const staleCutoff = new Date(now.getTime() - STATUS_TTL_MS);
+  return {
+    ...base,
+    $or: [
+      { expiresAt: { $gt: now } },
+      { expiresAt: null, updatedAt: { $gt: staleCutoff } },
+    ],
   };
 }
 
@@ -128,7 +157,9 @@ function serializeStatus(status) {
  */
 exports.getMyStatus = async (req, res) => {
   try {
-    const status = await Status.findOne({ user: req.user.userId }).populate(
+    const status = await Status.findOne(
+      activeStatusFilter({ user: req.user.userId })
+    ).populate(
       'user',
       AUTHOR_FIELDS
     );
@@ -178,6 +209,7 @@ exports.upsertMyStatus = async (req, res) => {
       fileName: '',
       fileSize: 0,
       viewCount: 0,
+      expiresAt: new Date(Date.now() + STATUS_TTL_MS),
       linkUrl: '',
       linkTitle: '',
       linkThumbnailUrl: '',
@@ -321,7 +353,9 @@ exports.getStatusFeed = async (req, res) => {
       return res.status(200).json({ success: true, count: 0, statuses: [] });
     }
 
-    const statuses = await Status.find({ user: { $in: [...contactIds] } })
+    const statuses = await Status.find(
+      activeStatusFilter({ user: { $in: [...contactIds] } })
+    )
       .populate('user', AUTHOR_FIELDS)
       .sort({ updatedAt: -1 })
       .limit(100);
@@ -348,7 +382,9 @@ exports.getUserStatus = async (req, res) => {
       return res.status(400).json({ error: 'Invalid user id' });
     }
 
-    const status = await Status.findOne({ user: userId }).populate(
+    const status = await Status.findOne(
+      activeStatusFilter({ user: userId })
+    ).populate(
       'user',
       AUTHOR_FIELDS
     );
@@ -374,7 +410,9 @@ exports.getStatusById = async (req, res) => {
       return res.status(400).json({ error: 'Invalid status id' });
     }
 
-    const status = await Status.findById(statusId).populate(
+    const status = await Status.findOne(
+      activeStatusFilter({ _id: statusId })
+    ).populate(
       'user',
       AUTHOR_FIELDS
     );
@@ -410,7 +448,9 @@ exports.recordStatusView = async (req, res) => {
       return res.status(400).json({ error: 'Invalid status id' });
     }
 
-    const status = await Status.findById(statusId).select('user viewCount');
+    const status = await Status.findOne(
+      activeStatusFilter({ _id: statusId })
+    ).select('user viewCount expiresAt updatedAt createdAt');
     if (!status) {
       return res.status(404).json({ error: 'Status no longer available' });
     }
@@ -430,7 +470,12 @@ exports.recordStatusView = async (req, res) => {
 
     const result = await StatusView.updateOne(
       { status: status._id, viewer: viewerId },
-      { $setOnInsert: { viewedAt: new Date() } },
+      {
+        $setOnInsert: {
+          viewedAt: new Date(),
+          expiresAt: statusExpiresAt(status),
+        },
+      },
       { upsert: true }
     );
 
@@ -464,7 +509,9 @@ exports.getStatusViewers = async (req, res) => {
       return res.status(400).json({ error: 'Invalid status id' });
     }
 
-    const status = await Status.findById(statusId).select('user viewCount');
+    const status = await Status.findOne(
+      activeStatusFilter({ _id: statusId })
+    ).select('user viewCount expiresAt updatedAt createdAt');
     if (!status) {
       return res.status(404).json({ error: 'Status no longer available' });
     }

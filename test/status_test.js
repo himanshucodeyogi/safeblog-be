@@ -266,7 +266,50 @@ async function runTests() {
       throw new Error(`status by id failed: ${JSON.stringify(reopened.data)}`);
     }
 
-    console.log('[Test 9] Validation...');
+    console.log('[Test 9] 24-hour expiry...');
+    const expiresAt = video.data.status?.expiresAt;
+    const ttlHours =
+      (new Date(expiresAt).getTime() - Date.now()) / (60 * 60 * 1000);
+    if (!expiresAt || ttlHours < 23.5 || ttlHours > 24.1) {
+      throw new Error(`expected ~24h expiry, got ${expiresAt} (${ttlHours}h)`);
+    }
+
+    // Simulate the status crossing its 24-hour window.
+    await Status.updateOne(
+      { _id: bobStatusId },
+      { $set: { expiresAt: new Date(Date.now() - 1000) } }
+    );
+
+    const expiredMine = await fetchJson('/api/chat/status/me', { headers: authB });
+    if (expiredMine.status !== 200 || expiredMine.data.status !== null) {
+      throw new Error(`expired status should be hidden: ${JSON.stringify(expiredMine.data)}`);
+    }
+
+    const expiredFeed = await fetchJson('/api/chat/status/feed', { headers: authA });
+    if (
+      (expiredFeed.data.statuses || []).some(
+        (status) => status.userId === loginB.user.id
+      )
+    ) {
+      throw new Error(`expired status must leave the feed: ${JSON.stringify(expiredFeed.data)}`);
+    }
+
+    const expiredById = await fetchJson(`/api/chat/status/id/${bobStatusId}`, {
+      headers: authB,
+    });
+    if (expiredById.status !== 404) {
+      throw new Error(`expired status by id should be 404, got ${expiredById.status}`);
+    }
+
+    const expiredView = await fetchJson(
+      `/api/chat/status/${bobStatusId}/view`,
+      { method: 'POST', headers: authA }
+    );
+    if (expiredView.status !== 404) {
+      throw new Error(`viewing an expired status should be 404, got ${expiredView.status}`);
+    }
+
+    console.log('[Test 10] Validation...');
     const badType = await fetchJson('/api/chat/status/me', {
       method: 'PUT',
       headers: authA,
@@ -294,7 +337,7 @@ async function runTests() {
       throw new Error(`bad link should be 400, got ${badLink.status}`);
     }
 
-    console.log('[Test 10] Delete status...');
+    console.log('[Test 11] Delete status...');
     const removed = await fetchJson('/api/chat/status/me', {
       method: 'DELETE',
       headers: authB,

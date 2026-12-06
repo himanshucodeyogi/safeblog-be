@@ -26,12 +26,18 @@ const StatusViewSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    // Mirrors the parent status expiry so viewer rows are cleaned up too.
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
+    },
   },
   { timestamps: true }
 );
 
 StatusViewSchema.index({ status: 1, viewer: 1 }, { unique: true });
 StatusViewSchema.index({ status: 1, viewedAt: -1 });
+StatusViewSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 module.exports =
   mongoose.models.StatusView ||

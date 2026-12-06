@@ -41,12 +41,18 @@ const StatusInteractionSchema = new mongoose.Schema(
       ref: 'Message',
       default: null,
     },
+    // Mirrors the parent status expiry so interaction rows are cleaned up too.
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
+    },
   },
   { timestamps: true }
 );
 
 StatusInteractionSchema.index({ status: 1, createdAt: -1 });
 StatusInteractionSchema.index({ status: 1, user: 1, createdAt: -1 });
+StatusInteractionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 module.exports =
   mongoose.models.StatusInteraction ||
