@@ -17,6 +17,7 @@ const { handler, middleware } = require('./express-compat');
 const authController = require('../controllers/authController');
 const blogController = require('../controllers/blogController');
 const chatController = require('../controllers/chatController');
+const statusController = require('../controllers/statusController');
 const sseService = require('../services/sseService');
 const {
   authenticateToken,
@@ -199,6 +200,13 @@ chat.patch('/presence/offline', handler(chatController.offlinePresence));
 chat.use('*', middleware(requireMode('SECRET')));
 
 chat.get('/users/search', handler(chatController.searchUsers));
+
+// Profile status (text / photo / video / video link)
+chat.get('/status/me', handler(statusController.getMyStatus));
+chat.put('/status/me', handler(statusController.upsertMyStatus));
+chat.delete('/status/me', handler(statusController.deleteMyStatus));
+chat.get('/status/feed', handler(statusController.getStatusFeed));
+chat.get('/status/user/:userId', handler(statusController.getUserStatus));
 
   // Real GIF search (Giphy/Tenor proxy; see services/gifService.js)
   chat.get('/gifs', handler(chatController.getGifs));

@@ -1,0 +1,302 @@
+const mongoose = require('mongoose');
+const { Status, PrivateChat } = require('../models');
+
+// Public profile fields shown on a status card (same shape as chat contacts).
+const AUTHOR_FIELDS = 'username displayName avatarUrl profileColor emojiStatus';
+
+// Base64 inflates bytes by ~33%, and MongoDB caps one document at 16 MB.
+// These are caps for the ENCODED string, leaving headroom for the other fields.
+const MAX_IMAGE_CHARS = 8 * 1024 * 1024; // ~6 MB original image
+const MAX_VIDEO_CHARS = 14 * 1024 * 1024; // ~10.5 MB original video
+
+const STATUS_TYPES = ['text', 'image', 'video', 'link'];
+
+function cleanString(value, maxLength) {
+  const str = value === undefined || value === null ? '' : String(value).trim();
+  return maxLength ? str.slice(0, maxLength) : str;
+}
+
+function isValidObjectId(value) {
+  return mongoose.Types.ObjectId.isValid(value);
+}
+
+function parseHttpUrl(value) {
+  const raw = cleanString(value, 2048);
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch (_) {
+    return null;
+  }
+}
+
+/** Derive a YouTube poster image so link statuses render a video card. */
+function youtubeThumbnail(url) {
+  const patterns = [
+    /youtube\.com\/watch\?(?:.*&)?v=([\w-]{11})/i,
+    /youtu\.be\/([\w-]{11})/i,
+    /youtube\.com\/shorts\/([\w-]{11})/i,
+    /youtube\.com\/embed\/([\w-]{11})/i,
+    /youtube\.com\/live\/([\w-]{11})/i,
+  ];
+  for (const pattern of patterns) {
+    const match = url.match(pattern);
+    if (match) return `https://img.youtube.com/vi/${match[1]}/hqdefault.jpg`;
+  }
+  return '';
+}
+
+function authorFromStatus(status) {
+  const user = status.user;
+  if (!user || !user._id) {
+    return null;
+  }
+  return {
+    id: user._id,
+    username: user.username || '',
+    displayName: user.displayName || user.username || 'Safe User',
+    avatarUrl: user.avatarUrl || '',
+    profileColor: user.profileColor || '',
+    emojiStatus: user.emojiStatus || '',
+  };
+}
+
+function serializeStatus(status) {
+  if (!status) return null;
+  const author = authorFromStatus(status);
+  return {
+    id: status._id,
+    userId: author ? author.id : status.user,
+    type: status.type,
+    text: status.text || '',
+    mediaUrl: status.mediaUrl || '',
+    mediaMimeType: status.mediaMimeType || '',
+    fileName: status.fileName || '',
+    fileSize: status.fileSize || 0,
+    linkUrl: status.linkUrl || '',
+    linkTitle: status.linkTitle || '',
+    linkThumbnailUrl: status.linkThumbnailUrl || '',
+    createdAt: status.createdAt,
+    updatedAt: status.updatedAt,
+    author,
+  };
+}
+
+/**
+ * GET /api/chat/status/me
+ * The signed-in user's current profile status (or null).
+ */
+exports.getMyStatus = async (req, res) => {
+  try {
+    const status = await Status.findOne({ user: req.user.userId }).populate(
+      'user',
+      AUTHOR_FIELDS
+    );
+    return res.status(200).json({
+      success: true,
+      status: serializeStatus(status),
+    });
+  } catch (error) {
+    console.error('[StatusController.getMyStatus] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * PUT /api/chat/status/me
+ * Create or replace the signed-in user's profile status.
+ *
+ * Body:
+ *   { type: 'text', text }
+ *   { type: 'image', mediaUrl, mediaMimeType?, fileName?, fileSize?, text? }
+ *   { type: 'video', mediaUrl, mediaMimeType?, fileName?, fileSize?, text? }
+ *   { type: 'link', linkUrl, linkTitle?, text? }
+ */
+exports.upsertMyStatus = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const body = req.body || {};
+    const type = cleanString(body.type, 20).toLowerCase();
+
+    if (!STATUS_TYPES.includes(type)) {
+      return res.status(400).json({
+        error: 'Status type must be one of: text, image, video, link',
+      });
+    }
+
+    const text = cleanString(body.text, 500);
+    if (text.length > 500) {
+      return res.status(400).json({ error: 'Status text cannot exceed 500 characters' });
+    }
+
+    const update = {
+      user: userId,
+      type,
+      text,
+      mediaUrl: '',
+      mediaMimeType: '',
+      fileName: '',
+      fileSize: 0,
+      linkUrl: '',
+      linkTitle: '',
+      linkThumbnailUrl: '',
+    };
+
+    if (type === 'text') {
+      if (!text) {
+        return res.status(400).json({ error: 'Write something for your text status' });
+      }
+    } else if (type === 'image' || type === 'video') {
+      const mediaUrl = cleanString(body.mediaUrl);
+      if (!mediaUrl) {
+        return res.status(400).json({
+          error: type === 'image' ? 'Choose a photo for your status' : 'Choose a video for your status',
+        });
+      }
+
+      const expectedPrefix = type === 'image' ? 'data:image/' : 'data:video/';
+      const isDataUri = mediaUrl.startsWith(expectedPrefix);
+      const isHttpUrl = /^https?:\/\//i.test(mediaUrl);
+      if (!isDataUri && !isHttpUrl) {
+        return res.status(400).json({
+          error:
+            type === 'image'
+              ? 'Photo status requires an image payload'
+              : 'Video status requires a video payload',
+        });
+      }
+
+      const maxChars = type === 'image' ? MAX_IMAGE_CHARS : MAX_VIDEO_CHARS;
+      if (mediaUrl.length > maxChars) {
+        return res.status(413).json({
+          error:
+            type === 'image'
+              ? 'Photo is too large (max ~6 MB)'
+              : 'Video is too large (max ~10 MB). Try a shorter clip.',
+        });
+      }
+
+      const mimeMatch = /^data:([^;,]+)[;,]/.exec(mediaUrl);
+      const mediaMimeType = cleanString(
+        body.mediaMimeType || (mimeMatch && mimeMatch[1]),
+        100
+      ).toLowerCase();
+      if (mediaMimeType && !mediaMimeType.startsWith(`${type}/`)) {
+        return res.status(400).json({ error: 'Media type does not match the status type' });
+      }
+
+      update.mediaUrl = mediaUrl;
+      update.mediaMimeType = mediaMimeType || (type === 'image' ? 'image/jpeg' : 'video/mp4');
+      update.fileName = cleanString(body.fileName, 200) || (type === 'image' ? 'status.jpg' : 'status.mp4');
+      update.fileSize = Math.max(0, Number(body.fileSize) || 0);
+    } else if (type === 'link') {
+      const linkUrl = parseHttpUrl(body.linkUrl);
+      if (!linkUrl) {
+        return res.status(400).json({ error: 'Enter a valid http(s) video link' });
+      }
+      update.linkUrl = linkUrl;
+      update.linkTitle = cleanString(body.linkTitle, 200);
+      update.linkThumbnailUrl = youtubeThumbnail(linkUrl);
+    }
+
+    const status = await Status.findOneAndUpdate(
+      { user: userId },
+      update,
+      {
+        upsert: true,
+        new: true,
+        setDefaultsOnInsert: true,
+        runValidators: true,
+      }
+    ).populate('user', AUTHOR_FIELDS);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Status updated',
+      status: serializeStatus(status),
+    });
+  } catch (error) {
+    console.error('[StatusController.upsertMyStatus] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * DELETE /api/chat/status/me
+ * Remove the signed-in user's profile status.
+ */
+exports.deleteMyStatus = async (req, res) => {
+  try {
+    await Status.deleteOne({ user: req.user.userId });
+    return res.status(200).json({ success: true, message: 'Status removed' });
+  } catch (error) {
+    console.error('[StatusController.deleteMyStatus] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * GET /api/chat/status/feed
+ * Active statuses of everyone the signed-in user has a private chat with.
+ */
+exports.getStatusFeed = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const chats = await PrivateChat.find({ participants: userId })
+      .select('participants')
+      .lean();
+
+    const contactIds = new Set();
+    for (const chat of chats) {
+      for (const participant of chat.participants || []) {
+        const id = participant.toString();
+        if (id !== userId.toString()) contactIds.add(id);
+      }
+    }
+
+    if (contactIds.size === 0) {
+      return res.status(200).json({ success: true, count: 0, statuses: [] });
+    }
+
+    const statuses = await Status.find({ user: { $in: [...contactIds] } })
+      .populate('user', AUTHOR_FIELDS)
+      .sort({ updatedAt: -1 })
+      .limit(100);
+
+    return res.status(200).json({
+      success: true,
+      count: statuses.length,
+      statuses: statuses.map(serializeStatus),
+    });
+  } catch (error) {
+    console.error('[StatusController.getStatusFeed] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * GET /api/chat/status/user/:userId
+ * Another user's current profile status (shown on their profile screen).
+ */
+exports.getUserStatus = async (req, res) => {
+  try {
+    const { userId } = req.params;
+    if (!isValidObjectId(userId)) {
+      return res.status(400).json({ error: 'Invalid user id' });
+    }
+
+    const status = await Status.findOne({ user: userId }).populate(
+      'user',
+      AUTHOR_FIELDS
+    );
+    return res.status(200).json({
+      success: true,
+      status: serializeStatus(status),
+    });
+  } catch (error) {
+    console.error('[StatusController.getUserStatus] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};

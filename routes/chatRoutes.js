@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const chatController = require('../controllers/chatController');
+const statusController = require('../controllers/statusController');
 const { authenticateToken, requireMode } = require('../middleware/auth');
 
 // All chat routes require authentication
@@ -23,6 +24,13 @@ router.get('/stream', chatController.streamChatSSE);
 
 // User Discovery in Secret App
 router.get('/users/search', chatController.searchUsers);
+
+// Profile status (text / photo / video / video link)
+router.get('/status/me', statusController.getMyStatus);
+router.put('/status/me', statusController.upsertMyStatus);
+router.delete('/status/me', statusController.deleteMyStatus);
+router.get('/status/feed', statusController.getStatusFeed);
+router.get('/status/user/:userId', statusController.getUserStatus);
 
 // Real GIF search (Giphy/Tenor proxy; see services/gifService.js)
 router.get('/gifs', chatController.getGifs);

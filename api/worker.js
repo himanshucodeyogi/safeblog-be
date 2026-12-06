@@ -39,7 +39,9 @@ export { SafeBlogDO };
 // v11 = 10x faster messaging: cross-node SSE fan-out (POST
 //       /api/internal/fanout-message), atomic chat metadata updateOne in
 //       sendMessage, 300ms SSE db-sync poll + staggered secondary queries.
-const DO_INSTANCE_NAME = 'safeblog-app-v11';
+// v12 = profile status (text / photo / video / video link): /api/chat/status
+//       routes + Status model.
+const DO_INSTANCE_NAME = 'safeblog-app-v12';
 
 export default {
   async fetch(request, env) {
