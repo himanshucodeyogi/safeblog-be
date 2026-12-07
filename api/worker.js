@@ -48,7 +48,10 @@ export { SafeBlogDO };
 // v16 = large-media GridFS storage: chat attachments and status photo/video are
 //       offloaded to MongoDB GridFS + served via signed GET /api/media/:id, so
 //       the 16 MB per-document limit no longer caps uploads.
-const DO_INSTANCE_NAME = 'safeblog-app-v16';
+// v17 = followed-writer notifications: new_post Activity notifications + FCM
+//       push when a writer you follow publishes a public story, plus
+//       newest-first Explore feed ordering.
+const DO_INSTANCE_NAME = 'safeblog-app-v17';
 
 export default {
   async fetch(request, env) {

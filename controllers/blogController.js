@@ -4,6 +4,7 @@ const {
   BlogComment,
   BlogNotification,
 } = require('../models');
+const fcmService = require('../services/fcmService');
 
 // Daily prompt master repository (Matches Screenshots 1 & 5)
 const DAILY_PROMPTS = [
@@ -372,6 +373,80 @@ const upsertNotification = async ({
   }
 };
 
+/**
+ * When a writer publishes a new public story, notify every follower two ways:
+ *   1. An in-app Activity notification (bell), and
+ *   2. A best-effort device push so it reaches them in the system tray.
+ * Self-notifications are skipped inside [upsertNotification].
+ */
+const notifyFollowersOfNewPost = async (authorId, blogId, req) => {
+  if (!authorId || !blogId) return;
+  try {
+    const author = await User.findById(authorId).select(
+      'followers username displayName'
+    );
+    const followers = author?.followers || [];
+    if (followers.length === 0) return;
+
+    // 1. In-app Activity notifications (bell).
+    await Promise.all(
+      followers.map((followerId) =>
+        upsertNotification({
+          userId: followerId,
+          actorId: authorId,
+          type: 'new_post',
+          blogId,
+        })
+      )
+    );
+
+    // 2. Best-effort device push. Runs in the background (req.waitUntil on
+    // serverless) so it never delays the author's publish response.
+    const pushTask = (async () => {
+      try {
+        const [blog, followerDocs] = await Promise.all([
+          DecoyBlog.findById(blogId).select('title'),
+          User.find({
+            _id: { $in: followers },
+            fcmToken: { $ne: null },
+          }).select('fcmToken'),
+        ]);
+        if (!blog || followerDocs.length === 0) return;
+
+        const authorName =
+          author.displayName || author.username || 'A writer you follow';
+        await Promise.all(
+          followerDocs
+            .filter((doc) => doc.fcmToken)
+            .map((doc) =>
+              fcmService.sendBlogPostNotification(doc.fcmToken, {
+                blogId,
+                authorName,
+                blogTitle: blog.title,
+              })
+            )
+        );
+      } catch (pushError) {
+        console.error(
+          '[BlogController] follower push error:',
+          pushError.message
+        );
+      }
+    })();
+
+    if (req && typeof req.waitUntil === 'function') {
+      req.waitUntil(pushTask);
+    } else {
+      await pushTask;
+    }
+  } catch (error) {
+    console.error(
+      '[BlogController] notifyFollowersOfNewPost error:',
+      error.message
+    );
+  }
+};
+
 const canViewBlog = (blog, viewerId) => {
   if (!blog) return false;
   if (blog.isPublic && !blog.isDraft) return true;
@@ -533,7 +608,7 @@ exports.getExploreFeed = async (req, res) => {
     const {
       mood,
       tab = 'for_you',
-      sort = 'most_liked',
+      sort = 'newest',
       q,
       page = 1,
       limit = 10,
@@ -773,6 +848,11 @@ exports.createEntry = async (req, res) => {
       await bumpStreak(userId, clampTzOffset(tzOffset));
     }
 
+    // Followers get an Activity notification the moment a public story goes live.
+    if (!isDraft && Boolean(isPublic)) {
+      await notifyFollowersOfNewPost(userId, newBlog._id, req);
+    }
+
     const populated = await DecoyBlog.findById(newBlog._id).populate(
       'userId',
       'username displayName avatarUrl bio profileColor emojiStatus'
@@ -861,6 +941,7 @@ exports.updateEntry = async (req, res) => {
     } = req.body;
 
     const wasDraft = blog.isDraft;
+    const wasPublic = blog.isPublic;
 
     if (title !== undefined) blog.title = title;
     if (content !== undefined) blog.content = content;
@@ -880,6 +961,12 @@ exports.updateEntry = async (req, res) => {
     // Publishing a draft counts as activity for the day.
     if (wasDraft && !blog.isDraft) {
       await bumpStreak(userId, clampTzOffset(tzOffset));
+    }
+
+    // Notify followers the first time a story becomes publicly visible
+    // (a draft published, or a private entry flipped to public).
+    if (blog.isPublic && !blog.isDraft && (wasDraft || !wasPublic)) {
+      await notifyFollowersOfNewPost(userId, blog._id, req);
     }
 
     const populated = await DecoyBlog.findById(blog._id).populate(

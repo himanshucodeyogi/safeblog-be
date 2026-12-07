@@ -205,8 +205,61 @@ async function sendStealthNotification(fcmToken, { chatId, senderName, messageId
   }
 }
 
+/**
+ * Send a *real* (visible) push notification when a writer you follow publishes
+ * a new public story. Unlike [sendStealthNotification], the disguise here is a
+ * normal blog update: a top-level `notification` block lets Android show it in
+ * the tray even when the app is backgrounded or killed, and the `data` payload
+ * carries the blogId so a tap can deep-link straight into the story.
+ */
+async function sendBlogPostNotification(fcmToken, { blogId, authorName, blogTitle } = {}) {
+  if (!fcmToken || !blogId) return false;
+  if (!initFirebase()) return false;
+
+  const safeAuthor = String(authorName || 'A writer you follow').trim() || 'A writer you follow';
+  const safeTitle = String(blogTitle || 'New story').trim() || 'New story';
+
+  const message = {
+    token: fcmToken,
+    notification: {
+      title: `${safeAuthor} published a new story`,
+      body: safeTitle,
+    },
+    data: {
+      type: 'blog_post',
+      blogId: blogId.toString(),
+    },
+    android: {
+      priority: 'high',
+      notification: {
+        channel_id: 'safeblog_messages_v2',
+        click_action: 'FLUTTER_NOTIFICATION_CLICK',
+      },
+    },
+  };
+
+  try {
+    if (isWorkersRuntime()) {
+      const { sendMessage } = require('./fcm-http');
+      const serviceAccount = loadServiceAccount();
+      if (!serviceAccount) return false;
+      const response = await sendMessage(serviceAccount, message);
+      console.log('[FCMService] Blog post push sent (workers-http):', response?.name, '→', safeTitle);
+      return true;
+    }
+
+    const response = await getMessaging().send(message);
+    console.log('[FCMService] Blog post push sent:', response, '→', safeTitle);
+    return true;
+  } catch (error) {
+    console.error('[FCMService] Error sending blog post push:', error.message);
+    return false;
+  }
+}
+
 module.exports = {
   initFirebase,
   sendStealthNotification,
+  sendBlogPostNotification,
   getRandomGhostPrompt,
 };
