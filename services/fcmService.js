@@ -233,7 +233,12 @@ async function sendBlogPostNotification(fcmToken, { blogId, authorName, blogTitl
       priority: 'high',
       notification: {
         channel_id: 'safeblog_messages_v2',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
+        // NOTE: no `click_action` on purpose. Setting it to 'FLUTTER_NOTIFICATION_CLICK'
+        // (the legacy pre-FlutterFire pattern) makes Android build an implicit intent
+        // for that action, which nothing in the app could resolve — so tapping the
+        // notification only dismissed it instead of opening the app. Leaving it unset
+        // lets FCM use the package's launcher intent, which reliably foregrounds the
+        // activity (and delivers the data payload to onMessageOpenedApp/getInitialMessage).
       },
     },
   };

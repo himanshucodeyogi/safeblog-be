@@ -51,7 +51,9 @@ export { SafeBlogDO };
 // v17 = followed-writer notifications: new_post Activity notifications + FCM
 //       push when a writer you follow publishes a public story, plus
 //       newest-first Explore feed ordering.
-const DO_INSTANCE_NAME = 'safeblog-app-v17';
+// v18 = fix followed-writer push taps: drop the legacy click_action so Android
+//       uses the package launcher intent and actually opens the app.
+const DO_INSTANCE_NAME = 'safeblog-app-v18';
 
 export default {
   async fetch(request, env) {
