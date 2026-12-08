@@ -123,6 +123,38 @@ const UserSchema = new mongoose.Schema(
       default: [],
       select: false,
     },
+    // Ghost mode: the account never appears "online" to anyone (presence stays
+    // offline) even while the app is open. Away auto-reply still works because
+    // the app looks offline by design.
+    ghostMode: {
+      type: Boolean,
+      default: false,
+    },
+    // Panic-wipe scheduler (duress): after a wrong PIN, the account is queued
+    // for a data wipe this many hours later. Any successful PIN entry cancels
+    // it, so a genuine mistyped PIN is harmless but a coerced/duress unlock
+    // still triggers the wipe if the owner never gets back on.
+    panicWipeEnabled: {
+      type: Boolean,
+      default: false,
+    },
+    panicWipeDelayHours: {
+      type: Number,
+      default: 24,
+      min: 1,
+      max: 720,
+    },
+    pendingWipeAt: {
+      type: Date,
+      default: null,
+    },
+    // Consecutive wrong PIN attempts. The wipe is only armed after a few, so a
+    // single typo never queues a deletion.
+    panicWipeFailCount: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
     followers: [
       {
         type: mongoose.Schema.Types.ObjectId,
@@ -143,6 +175,77 @@ const UserSchema = new mongoose.Schema(
       type: String,
       default: null,
       index: true,
+    },
+    // ------------------------------------------------------------------
+    // Thor Bot: per-account assistant bot. When `isBot` is true this User
+    // document is a private assistant owned by exactly one account
+    // (`botOwner`). Bots never log in and are hidden from user discovery.
+    // ------------------------------------------------------------------
+    isBot: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    // The account this bot belongs to (null for real users).
+    botOwner: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    // Whether the assistant is active for its owner.
+    botEnabled: {
+      type: Boolean,
+      default: true,
+    },
+    // false (default) = scheduled/auto messages are sent AS the bot.
+    // true            = they are sent as the owning user (their name/avatar).
+    botSendAsUser: {
+      type: Boolean,
+      default: false,
+    },
+    // Owner-editable display name of the assistant (default "Thor Bot").
+    botDisplayName: {
+      type: String,
+      trim: true,
+      default: 'Thor Bot',
+      maxlength: [64, 'Bot name is too long'],
+    },
+    // Whether the assistant answers chat messages with an LLM reply (NVIDIA
+    // NIM). When false the bot chat is a silent notes/commands channel.
+    botAiEnabled: {
+      type: Boolean,
+      default: true,
+    },
+    // Lightweight per-account guard so a rapid double-send cannot fire two
+    // LLM generations for the same turn.
+    botAiLastAt: {
+      type: Date,
+      default: null,
+    },
+    // ------------------------------------------------------------------
+    // Away auto-reply: when enabled, a single automatic reply is sent on the
+    // account's behalf if someone messages them while they are offline.
+    // ------------------------------------------------------------------
+    autoReplyEnabled: {
+      type: Boolean,
+      default: false,
+    },
+    autoReplyMessage: {
+      type: String,
+      trim: true,
+      default: "I'm away right now. I'll reply as soon as I can.",
+      maxlength: [500, 'Auto-reply message is too long'],
+    },
+    // Minimum minutes between two automatic replies to the same person.
+    autoReplyCooldownMinutes: {
+      type: Number,
+      default: 60,
+      min: 0,
+    },
+    autoReplyLastAt: {
+      type: Date,
+      default: null,
     },
   },
   {

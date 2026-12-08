@@ -38,6 +38,14 @@ new_sqlite_classes = ["SafeBlogDO"]
 # the mongoose connection and SSE clients), so it can be deleted later from
 # the dashboard (Workers → Durable Objects) at any time.
 
+# ---------------------------------------------------------------------------
+# Cron Trigger: every minute, the Worker's scheduled() handler pokes the DO's
+# /api/jobs/run-due route to deliver any due scheduled actions (Thor Bot).
+# Requires the CRON_SECRET (or FANOUT/JWT) secret to be set as well.
+# ---------------------------------------------------------------------------
+[triggers]
+crons = ["* * * * *"]
+
 [observability]
 enabled = true
 

@@ -53,12 +53,44 @@ export { SafeBlogDO };
 //       newest-first Explore feed ordering.
 // v18 = fix followed-writer push taps: drop the legacy click_action so Android
 //       uses the package launcher intent and actually opens the app.
-const DO_INSTANCE_NAME = 'safeblog-app-v18';
+// v19 = Thor Bot: per-account assistant user + pinned bot chat (services/
+//       botService.js), bot settings API (/api/chat/bot), scheduled actions
+//       (/api/chat/jobs) + the cron send engine (/api/jobs/run-due, driven by
+//       the scheduled() handler below at every minute).
+// v20 = AI (NVIDIA NIM) smart replies / summaries / translate / caption and
+//       groups (public + invite-code private) with moderation.
+// v21 = privacy features: ghost mode, device sessions + new-login alerts,
+//       scheduled panic wipe on wrong PINs, and the self-destruct enforcer.
+const DO_INSTANCE_NAME = 'safeblog-app-v21';
 
 export default {
   async fetch(request, env) {
     const id = env.SAFEBLOG.idFromName(DO_INSTANCE_NAME);
     const stub = env.SAFEBLOG.get(id);
     return stub.fetch(request);
-  }
+  },
+
+  // Cloudflare Cron Trigger (see [triggers] in wrangler.toml, every minute).
+  // Forwarded to the DO's normal /api/jobs/run-due route with the shared cron
+  // secret, so the send engine runs with the same warm mongoose connection the
+  // rest of the app uses.
+  async scheduled(event, env, ctx) {
+    const secret =
+      env.CRON_SECRET || env.FANOUT_SECRET || env.JWT_SECRET || '';
+    const id = env.SAFEBLOG.idFromName(DO_INSTANCE_NAME);
+    const stub = env.SAFEBLOG.get(id);
+    const url = `https://safeblog.internal/api/jobs/run-due?secret=${encodeURIComponent(
+      secret
+    )}`;
+    ctx.waitUntil(
+      stub
+        .fetch(url, { method: 'POST' })
+        .then((res) => {
+          if (!res.ok) {
+            console.error('[cron] run-due responded', res.status);
+          }
+        })
+        .catch((err) => console.error('[cron] run-due failed:', err.message))
+    );
+  },
 };

@@ -87,6 +87,13 @@ const DecoyBlogSchema = new mongoose.Schema(
         ref: 'User',
       },
     ],
+    // Set when this entry was produced by a scheduled auto-post. Combined with
+    // a sparse unique index it makes the scheduler idempotent: a retried run
+    // reuses the same key and can never publish the same story twice.
+    sourceJobKey: {
+      type: String,
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -111,6 +118,10 @@ DecoyBlogSchema.pre('save', function (next) {
 DecoyBlogSchema.index({ userId: 1, createdAt: -1 });
 DecoyBlogSchema.index({ isPublic: 1, isDraft: 1, createdAt: -1 });
 DecoyBlogSchema.index({ isPublic: 1, mood: 1, createdAt: -1 });
+DecoyBlogSchema.index(
+  { sourceJobKey: 1 },
+  { unique: true, partialFilterExpression: { sourceJobKey: { $type: 'string' } } }
+);
 
 module.exports =
   mongoose.models.DecoyBlog || mongoose.model('DecoyBlog', DecoyBlogSchema);

@@ -7,6 +7,9 @@ const Message = require('./Message');
 const Status = require('./Status');
 const StatusView = require('./StatusView');
 const StatusInteraction = require('./StatusInteraction');
+const ScheduledJob = require('./ScheduledJob');
+const MessageTemplate = require('./MessageTemplate');
+const DeviceSession = require('./DeviceSession');
 
 module.exports = {
   User,
@@ -27,4 +30,10 @@ module.exports = {
   StatusViews: StatusView,
   StatusInteraction,
   StatusInteractions: StatusInteraction,
+  ScheduledJob,
+  ScheduledJobs: ScheduledJob,
+  MessageTemplate,
+  MessageTemplates: MessageTemplate,
+  DeviceSession,
+  DeviceSessions: DeviceSession,
 };

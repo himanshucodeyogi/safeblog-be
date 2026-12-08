@@ -19,6 +19,14 @@ const blogController = require('../controllers/blogController');
 const chatController = require('../controllers/chatController');
 const statusController = require('../controllers/statusController');
 const mediaController = require('../controllers/mediaController');
+const botController = require('../controllers/botController');
+const jobController = require('../controllers/jobController');
+const templateController = require('../controllers/templateController');
+const autoReplyController = require('../controllers/autoReplyController');
+const broadcastController = require('../controllers/broadcastController');
+const groupController = require('../controllers/groupController');
+const aiController = require('../controllers/aiController');
+const privacyController = require('../controllers/privacyController');
 const sseService = require('../services/sseService');
 const {
   authenticateToken,
@@ -106,6 +114,31 @@ app.get('/u/:username', async (c) => {
 // parameter (see services/mediaService.js), not the Authorization header, so
 // Image.network / plain GET calls from the app can render the file.
 app.get('/api/media/:id', handler(mediaController.serveMedia));
+
+// Cron: deliver due scheduled actions (Thor Bot). Cloudflare Cron Triggers hit
+// this through api/worker.js's scheduled() handler; Vercel Cron hits it
+// directly with `Authorization: Bearer $CRON_SECRET` when CRON_SECRET is set.
+// A manual call can pass `x-cron-secret` or `?secret=` instead.
+const runDueHandler = handler(jobController.runDue);
+const runDueEndpoint = async (c) => {
+  const expected =
+    process.env.CRON_SECRET ||
+    process.env.FANOUT_SECRET ||
+    process.env.JWT_SECRET ||
+    '';
+  const authHeader = c.req.header('authorization') || '';
+  const bearer = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const provided =
+    c.req.header('x-cron-secret') || bearer || c.req.query('secret') || '';
+  if (!expected || provided !== expected) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  return runDueHandler(c);
+};
+app.get('/api/jobs/run-due', runDueEndpoint);
+app.post('/api/jobs/run-due', runDueEndpoint);
 
 // --------------------------------------------------- internal: SSE fan-out
 // Called by ANOTHER backend node right after it persisted a message, so this
@@ -243,6 +276,60 @@ chat.delete('/messages/:messageId', handler(chatController.deleteMessage));
   chat.put('/messages/:messageId', handler(chatController.editMessage));
 chat.patch('/messages/read', handler(chatController.markAsRead));
 chat.post('/messages/:messageId/react', handler(chatController.addReaction));
+
+// Thor Bot — per-account assistant profile & settings
+chat.get('/bot', handler(botController.getBot));
+chat.patch('/bot', handler(botController.updateBot));
+
+// Scheduled actions (messages / reminders)
+chat.post('/jobs', handler(jobController.createJob));
+chat.get('/jobs', handler(jobController.listJobs));
+chat.get('/jobs/:id', handler(jobController.getJob));
+chat.patch('/jobs/:id', handler(jobController.updateJob));
+chat.delete('/jobs/:id', handler(jobController.cancelJob));
+chat.post('/jobs/:id/run-now', handler(jobController.runJobNow));
+
+// Quick-reply templates
+chat.get('/templates', handler(templateController.listTemplates));
+chat.post('/templates', handler(templateController.createTemplate));
+chat.patch('/templates/:id', handler(templateController.updateTemplate));
+chat.delete('/templates/:id', handler(templateController.deleteTemplate));
+
+// Away auto-reply settings
+chat.get('/autoreply', handler(autoReplyController.getAutoReply));
+chat.patch('/autoreply', handler(autoReplyController.updateAutoReply));
+
+// Broadcast one message to many contacts
+chat.post('/broadcast', handler(broadcastController.broadcast));
+
+// Thor Bot AI features (NVIDIA NIM).
+chat.get('/ai/status', handler(aiController.getStatus));
+chat.post('/ai/smart-replies', handler(aiController.smartReplies));
+chat.post('/ai/summarize', handler(aiController.summarize));
+chat.post('/ai/translate', handler(aiController.translate));
+chat.post('/ai/caption', handler(aiController.caption));
+chat.post('/ai/command', handler(aiController.command));
+
+// Privacy & security: ghost mode, device sessions, panic wipe.
+chat.get('/privacy', handler(privacyController.getPrivacy));
+chat.patch('/privacy', handler(privacyController.updatePrivacy));
+chat.get('/devices', handler(privacyController.listDevices));
+chat.delete('/devices/:id', handler(privacyController.revokeDevice));
+chat.post('/devices/revoke-others', handler(privacyController.revokeOthers));
+chat.post('/panic-wipe', handler(privacyController.panicWipe));
+
+// Group chats (public + private). Join is invite-code only — no discovery.
+chat.post('/groups', handler(groupController.createGroup));
+chat.get('/groups', handler(groupController.listGroups));
+chat.post('/groups/join', handler(groupController.joinGroup));
+chat.get('/groups/:groupId', handler(groupController.getGroup));
+chat.patch('/groups/:groupId', handler(groupController.updateGroup));
+chat.delete('/groups/:groupId', handler(groupController.deleteGroup));
+chat.post('/groups/:groupId/members', handler(groupController.addMembers));
+chat.delete('/groups/:groupId/members/:memberId', handler(groupController.removeMember));
+chat.post('/groups/:groupId/admins', handler(groupController.setAdmin));
+chat.post('/groups/:groupId/invite/rotate', handler(groupController.rotateInvite));
+chat.post('/groups/:groupId/leave', handler(groupController.leaveGroup));
 
 // NOTE: GET /stream is handled natively in worker.js (long-lived SSE).
 app.route('/api/chat', chat);

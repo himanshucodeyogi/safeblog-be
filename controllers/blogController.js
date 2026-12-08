@@ -447,6 +447,12 @@ const notifyFollowersOfNewPost = async (authorId, blogId, req) => {
   }
 };
 
+// Reused by the scheduler so a scheduled publish bumps streak and notifies
+// followers exactly like a normal in-app publish.
+exports.bumpStreak = bumpStreak;
+exports.notifyFollowersOfNewPost = notifyFollowersOfNewPost;
+exports.clampTzOffset = clampTzOffset;
+
 const canViewBlog = (blog, viewerId) => {
   if (!blog) return false;
   if (blog.isPublic && !blog.isDraft) return true;

@@ -1,6 +1,71 @@
 const { User } = require('../models');
 const { generateToken } = require('../middleware/auth');
 const { encryptPin } = require('../services/pinVault');
+const botService = require('../services/botService');
+const deviceSessionService = require('../services/deviceSessionService');
+
+/** Best-effort device-session tracking for new-login alerts. */
+function trackDevice(req, userId) {
+  const body = req.body || {};
+  const ua = req.headers ? req.headers['user-agent'] || '' : '';
+  deviceSessionService
+    .recordLogin({
+      userId,
+      deviceId: body.deviceId,
+      name: body.deviceName,
+      platform: body.platform,
+      ip: (req.ip || '').toString(),
+      userAgent: ua,
+    })
+    .catch(() => {});
+}
+
+// Wrong PINs before a panic wipe is armed (a single typo must never queue one).
+const PANIC_WIPE_FAIL_THRESHOLD = 3;
+
+/**
+ * Register a wrong PIN. After [PANIC_WIPE_FAIL_THRESHOLD] consecutive misses
+ * on an account with the safety net enabled, queue a data wipe for
+ * `panicWipeDelayHours` later. Best-effort, never throws.
+ */
+async function registerWrongPin(user) {
+  if (!user || !user.panicWipeEnabled) return;
+  try {
+    const fresh = await User.findOneAndUpdate(
+      { _id: user._id },
+      { $inc: { panicWipeFailCount: 1 } },
+      { new: true }
+    ).select('panicWipeFailCount panicWipeDelayHours pendingWipeAt');
+    if (!fresh) return;
+    const fails = fresh.panicWipeFailCount || 0;
+    if (fails < PANIC_WIPE_FAIL_THRESHOLD || fresh.pendingWipeAt) return;
+
+    const hours = Math.min(Math.max(fresh.panicWipeDelayHours || 24, 1), 720);
+    await User.updateOne(
+      { _id: user._id, pendingWipeAt: null },
+      { $set: { pendingWipeAt: new Date(Date.now() + hours * 3600 * 1000) } }
+    ).catch(() => {});
+    botService
+      .sendBotNotice(
+        user._id,
+        `⚠️ ${fails} wrong PIN attempts detected.\n\n` +
+          `If this wasn't you, sign in with your Safe PIN within ${hours} ` +
+          'hours to cancel the scheduled panic wipe. Until then, all chat ' +
+          'data will be erased automatically.',
+        { preview: '⚠️ Wrong PIN detected', fcmTitle: 'Safe Blog' }
+      )
+      .catch(() => {});
+  } catch (_) {}
+}
+
+/** Clear the wrong-PIN counter / queued wipe after a successful sign-in. */
+async function clearPanicWipe(user) {
+  if (!user) return;
+  await User.updateOne(
+    { _id: user._id },
+    { $set: { panicWipeFailCount: 0, pendingWipeAt: null } }
+  ).catch(() => {});
+}
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
 
@@ -134,6 +199,16 @@ exports.register = async (req, res) => {
       blogPinEnc,
       safePinEnc,
     });
+
+    // Every account gets its own Thor Bot assistant. Best-effort so a bot
+    // provisioning hiccup never blocks account creation (it is retried lazily
+    // the first time the chat list loads).
+    try {
+      await botService.getOrCreateBotForUser(user._id);
+    } catch (botErr) {
+      console.error('[AuthController.register] Thor Bot provisioning failed:', botErr.message);
+    }
+
     // Default to Decoy mode token on registration
     const token = generateToken({
       userId: user._id,
@@ -141,6 +216,8 @@ exports.register = async (req, res) => {
       email: user.email,
       username: user.username,
     });
+
+    trackDevice(req, user._id);
 
     res.status(201).json({
       success: true,
@@ -183,7 +260,7 @@ exports.verifyPin = async (req, res) => {
         { email: normalizedIdentifier },
         { username: normalizedIdentifier },
       ],
-    }).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc');
+    }).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc +panicWipeFailCount');
 
     if (!user) {
       return res.status(404).json({
@@ -212,6 +289,9 @@ exports.verifyPin = async (req, res) => {
         username: user.username,
       });
 
+      trackDevice(req, user._id);
+      await clearPanicWipe(user);
+
       return res.status(200).json({
         success: true,
         mode: 'SECRET',
@@ -238,6 +318,9 @@ exports.verifyPin = async (req, res) => {
         username: user.username,
       });
 
+      trackDevice(req, user._id);
+      await clearPanicWipe(user);
+
       return res.status(200).json({
         success: true,
         mode: 'DECOY',
@@ -248,7 +331,8 @@ exports.verifyPin = async (req, res) => {
       });
     }
 
-    // Neither PIN matched
+    // Neither PIN matched — count the miss and maybe arm the panic wipe.
+    await registerWrongPin(user);
     return res.status(401).json({
       error: 'Incorrect PIN entered. Please try again.',
       code: 'INVALID_PIN',
@@ -390,6 +474,8 @@ exports.googleAuth = async (req, res) => {
             email: user.email,
             username: user.username,
           });
+          trackDevice(req, user._id);
+          await clearPanicWipe(user);
           return res.status(200).json({
             success: true,
             mode: 'SECRET',
@@ -414,6 +500,8 @@ exports.googleAuth = async (req, res) => {
             email: user.email,
             username: user.username,
           });
+          trackDevice(req, user._id);
+          await clearPanicWipe(user);
           return res.status(200).json({
             success: true,
             mode: 'DECOY',
@@ -425,6 +513,7 @@ exports.googleAuth = async (req, res) => {
           });
         }
 
+        await registerWrongPin(user);
         return res.status(401).json({
           error: 'Incorrect PIN entered.',
           code: 'INVALID_PIN',
@@ -520,6 +609,13 @@ exports.googleAuth = async (req, res) => {
         });
       }
       throw err;
+    }
+
+    // Every account gets its own Thor Bot assistant (best-effort).
+    try {
+      await botService.getOrCreateBotForUser(user._id);
+    } catch (botErr) {
+      console.error('[AuthController.googleAuth] Thor Bot provisioning failed:', botErr.message);
     }
 
     const token = generateToken({

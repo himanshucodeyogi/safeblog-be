@@ -107,6 +107,81 @@ const PrivateChatSchema = new mongoose.Schema(
       default: 'all',
       trim: true,
     },
+    // Thor Bot: marks the per-account assistant conversation so the chat list
+    // can always pin it to the very top and render a bot badge.
+    isBotChat: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    // The user who owns the assistant in this chat (null for normal chats).
+    botOwner: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    // ------------------------------------------------------------------
+    // Group chat support. A PrivateChat is polymorphic: `isGroup` turns it
+    // into a group conversation without a second message model, so messages,
+    // SSE, fan-out, read receipts and presence all keep working unchanged.
+    // Groups are joined ONLY through an invite code — there is no public
+    // discovery. `visibility` only controls how the invite is shared.
+    // ------------------------------------------------------------------
+    isGroup: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    groupName: {
+      type: String,
+      trim: true,
+      default: '',
+      maxlength: [100, 'Group name is too long'],
+    },
+    groupAvatarUrl: {
+      type: String,
+      default: '',
+    },
+    groupDescription: {
+      type: String,
+      trim: true,
+      default: '',
+      maxlength: [500, 'Group description is too long'],
+    },
+    groupAdmins: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
+    groupCreatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    groupVisibility: {
+      type: String,
+      enum: ['public', 'private'],
+      default: 'private',
+    },
+    // Short invite code. Anyone with the code (a shareable link) can join.
+    groupJoinCode: {
+      type: String,
+      default: null,
+    },
+    groupSettings: {
+      // Posted as a system message to each new member.
+      welcomeMessage: { type: String, trim: true, default: '', maxlength: 500 },
+      // Case-insensitive list of blocked words.
+      wordFilter: { type: [String], default: [] },
+      // When true, messages containing a URL are rejected.
+      blockLinks: { type: Boolean, default: false },
+      // When true, only admins may post.
+      onlyAdminsCanPost: { type: Boolean, default: false },
+      // Pin the newest admin message automatically.
+      autoPin: { type: Boolean, default: false },
+    },
     // Sync tombstones so local-first mobile caches stay consistent when
     // messages are deleted or chat history is cleared.
     historyClearedAt: {
@@ -129,6 +204,11 @@ const PrivateChatSchema = new mongoose.Schema(
 
 // Indexes for fast retrieval by user and sort by recency
 PrivateChatSchema.index({ participants: 1, lastMessageAt: -1 });
+// Invite code lookup (unique only for groups that actually have a code).
+PrivateChatSchema.index(
+  { groupJoinCode: 1 },
+  { unique: true, partialFilterExpression: { groupJoinCode: { $type: 'string' } } }
+);
 
 module.exports =
   mongoose.models.PrivateChat ||

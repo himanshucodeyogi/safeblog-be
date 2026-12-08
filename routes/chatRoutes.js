@@ -2,6 +2,14 @@ const express = require('express');
 const router = express.Router();
 const chatController = require('../controllers/chatController');
 const statusController = require('../controllers/statusController');
+const botController = require('../controllers/botController');
+const jobController = require('../controllers/jobController');
+const templateController = require('../controllers/templateController');
+const autoReplyController = require('../controllers/autoReplyController');
+const broadcastController = require('../controllers/broadcastController');
+const groupController = require('../controllers/groupController');
+const aiController = require('../controllers/aiController');
+const privacyController = require('../controllers/privacyController');
 const { authenticateToken, requireMode } = require('../middleware/auth');
 
 // All chat routes require authentication
@@ -21,6 +29,61 @@ router.use(requireMode('SECRET'));
 
 // SSE Real-Time Stream (Supports ?token= in query string or Bearer token)
 router.get('/stream', chatController.streamChatSSE);
+
+// Thor Bot — per-account assistant profile & settings
+router.get('/bot', botController.getBot);
+router.patch('/bot', botController.updateBot);
+
+// Scheduled actions (messages / reminders)
+router.post('/jobs', jobController.createJob);
+router.get('/jobs', jobController.listJobs);
+router.get('/jobs/:id', jobController.getJob);
+router.patch('/jobs/:id', jobController.updateJob);
+router.delete('/jobs/:id', jobController.cancelJob);
+router.post('/jobs/:id/run-now', jobController.runJobNow);
+
+// Quick-reply templates
+router.get('/templates', templateController.listTemplates);
+router.post('/templates', templateController.createTemplate);
+router.patch('/templates/:id', templateController.updateTemplate);
+router.delete('/templates/:id', templateController.deleteTemplate);
+
+// Away auto-reply settings
+router.get('/autoreply', autoReplyController.getAutoReply);
+router.patch('/autoreply', autoReplyController.updateAutoReply);
+
+// Broadcast one message to many contacts
+router.post('/broadcast', broadcastController.broadcast);
+
+// Thor Bot AI features (NVIDIA NIM). All are read/compose helpers — nothing is
+// sent without an explicit follow-up action from the client.
+router.get('/ai/status', aiController.getStatus);
+router.post('/ai/smart-replies', aiController.smartReplies);
+router.post('/ai/summarize', aiController.summarize);
+router.post('/ai/translate', aiController.translate);
+router.post('/ai/caption', aiController.caption);
+router.post('/ai/command', aiController.command);
+
+// Privacy & security: ghost mode, device sessions, panic wipe.
+router.get('/privacy', privacyController.getPrivacy);
+router.patch('/privacy', privacyController.updatePrivacy);
+router.get('/devices', privacyController.listDevices);
+router.delete('/devices/:id', privacyController.revokeDevice);
+router.post('/devices/revoke-others', privacyController.revokeOthers);
+router.post('/panic-wipe', privacyController.panicWipe);
+
+// Group chats (public + private). Join is invite-code only — no discovery.
+router.post('/groups', groupController.createGroup);
+router.get('/groups', groupController.listGroups);
+router.post('/groups/join', groupController.joinGroup);
+router.get('/groups/:groupId', groupController.getGroup);
+router.patch('/groups/:groupId', groupController.updateGroup);
+router.delete('/groups/:groupId', groupController.deleteGroup);
+router.post('/groups/:groupId/members', groupController.addMembers);
+router.delete('/groups/:groupId/members/:memberId', groupController.removeMember);
+router.post('/groups/:groupId/admins', groupController.setAdmin);
+router.post('/groups/:groupId/invite/rotate', groupController.rotateInvite);
+router.post('/groups/:groupId/leave', groupController.leaveGroup);
 
 // User Discovery in Secret App
 router.get('/users/search', chatController.searchUsers);

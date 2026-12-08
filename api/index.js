@@ -8,6 +8,7 @@ const blogRoutes = require('../routes/blogRoutes');
 const blogController = require('../controllers/blogController');
 const chatRoutes = require('../routes/chatRoutes');
 const mediaController = require('../controllers/mediaController');
+const jobController = require('../controllers/jobController');
 const sseService = require('../services/sseService');
 
 const app = express();
@@ -108,6 +109,28 @@ app.use('/api/chat', chatRoutes);
 // parameter (see services/mediaService.js) rather than the Authorization
 // header, so the app's Image.network / plain GET calls can load it.
 app.get('/api/media/:id', mediaController.serveMedia);
+
+// Cron: deliver due scheduled actions (Thor Bot). Cloudflare Cron Triggers or
+// Vercel Cron hit this with the shared secret; it can also be called manually
+// for testing. Protected by CRON_SECRET (falling back to FANOUT/JWT secret).
+const handleRunDue = (req, res) => {
+  const expected =
+    process.env.CRON_SECRET ||
+    process.env.FANOUT_SECRET ||
+    process.env.JWT_SECRET ||
+    '';
+  const authHeader = req.get('authorization') || '';
+  const bearer = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const provided = req.get('x-cron-secret') || bearer || req.query.secret || '';
+  if (!expected || provided !== expected) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  return jobController.runDue(req, res);
+};
+app.get('/api/jobs/run-due', handleRunDue);
+app.post('/api/jobs/run-due', handleRunDue);
 
 // Internal: cross-node SSE fan-out (called by another backend node right
 // after it persisted a message, so this node's local SSE clients receive it

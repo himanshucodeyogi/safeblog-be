@@ -12,6 +12,10 @@ const gifService = require('../services/gifService');
 const presenceService = require('../services/presenceService');
 const fanoutService = require('../services/fanoutService');
 const mediaService = require('../services/mediaService');
+const botService = require('../services/botService');
+const autoReplyService = require('../services/autoReplyService');
+const aiReplyService = require('../services/aiReplyService');
+const groupService = require('../services/groupService');
 
 // Telegram-style profile palette (must stay in sync with the Flutter app).
 const PROFILE_COLOR_KEYS = [
@@ -19,7 +23,7 @@ const PROFILE_COLOR_KEYS = [
 ];
 
 const USER_PUBLIC_FIELDS =
-  'username displayName avatarUrl bio profileColor emojiStatus lastActiveDate isOnline onlineUntil presenceUpdatedAt';
+  'username displayName avatarUrl bio profileColor emojiStatus lastActiveDate isOnline onlineUntil presenceUpdatedAt isBot botOwner botEnabled botSendAsUser botDisplayName';
 
 const REPLY_POPULATE_FIELDS =
   'text senderId imageUrl messageType fileName fileMimeType voiceDuration';
@@ -64,6 +68,42 @@ function contactOverrideFor(chat, userId) {
  * - custom* fields so the app can show/reset the current local override
  */
 function buildContactView(chat, userId) {
+  // Groups have no single "other" participant — the conversation header is the
+  // group itself. Reuse the same shape so the mobile UI needs no special case
+  // beyond the `isGroup` flag.
+  if (chat.isGroup) {
+    const name = chat.groupName || 'Group';
+    const admins = (chat.groupAdmins || []).map((a) => String(a));
+    return {
+      id: chat._id,
+      username: '',
+      displayName: name,
+      initials: name.substring(0, 2).toUpperCase(),
+      avatarUrl: chat.groupAvatarUrl || '',
+      bio: chat.groupDescription || '',
+      emojiStatus: '',
+      profileColor: '',
+      realDisplayName: name,
+      realEmojiStatus: '',
+      realProfileColor: '',
+      customName: '',
+      customEmojiStatus: '',
+      customProfileColor: '',
+      lastSeen: null,
+      isOnline: false,
+      onlineUntil: null,
+      onlineTtlMs: 0,
+      presenceUpdatedAt: null,
+      isBot: false,
+      botSendAsUser: false,
+      botEnabled: true,
+      isGroup: true,
+      memberCount: (chat.participants || []).length,
+      isAdmin: admins.includes(String(userId)),
+      visibility: chat.groupVisibility || 'private',
+    };
+  }
+
   const otherParticipant =
     chat.participants.find(
       (p) => p._id.toString() !== userId.toString()
@@ -112,6 +152,10 @@ function buildContactView(chat, userId) {
     onlineTtlMs: presence.onlineTtlMs,
     presenceUpdatedAt:
       otherParticipant?.presenceUpdatedAt || presence.lastSeen || null,
+    // Thor Bot marker: lets the app badge/pin the assistant automatically.
+    isBot: !!otherParticipant?.isBot,
+    botSendAsUser: !!otherParticipant?.botSendAsUser,
+    botEnabled: otherParticipant?.botEnabled !== false,
   };
 }
 
@@ -131,9 +175,11 @@ exports.searchUsers = async (req, res) => {
 
     const cleanQuery = q.trim().toLowerCase();
 
-    // Find users by username or email, excluding current user
+    // Find users by username or email, excluding current user and any
+    // assistant bots (Thor Bot must never appear in discovery).
     const users = await User.find({
       _id: { $ne: currentUserId },
+      isBot: { $ne: true },
       $or: [
         { username: cleanQuery },
         { email: cleanQuery },
@@ -193,6 +239,8 @@ function formatConversationForUser(chat, userId) {
     isMuted,
     isPinned: !!isPinned,
     isArchived: !!isArchived,
+    isBotChat: !!chat.isBotChat,
+    isGroup: !!chat.isGroup,
     contactIsTyping: !!otherTypingUntil,
     contactTypingUntil: otherTypingUntil || null,
     selfDestructTimer: chat.selfDestructTimer || 0,
@@ -218,6 +266,13 @@ exports.getConversations = async (req, res) => {
   try {
     const userId = req.user.userId;
     const { folder, archived } = req.query;
+
+    // Ensure this account has its Thor Bot + bot chat (idempotent, best-effort).
+    try {
+      await botService.getOrCreateBotForUser(userId);
+    } catch (botErr) {
+      console.error('[ChatController.getConversations] Bot ensure failed:', botErr.message);
+    }
 
     const query = {
       participants: userId,
@@ -250,8 +305,10 @@ exports.getConversations = async (req, res) => {
       archivedBy: userId,
     });
 
-    // Sort: Pinned chats first, then by last message timestamp
+    // Sort: Thor Bot first, then pinned chats, then by last message timestamp
     chats.sort((a, b) => {
+      if (a.isBotChat && !b.isBotChat) return -1;
+      if (!a.isBotChat && b.isBotChat) return 1;
       const aPinned = a.pinnedBy && a.pinnedBy.some((p) => p.toString() === userId.toString());
       const bPinned = b.pinnedBy && b.pinnedBy.some((p) => p.toString() === userId.toString());
       if (aPinned && !bPinned) return -1;
@@ -292,6 +349,13 @@ exports.syncDelta = async (req, res) => {
     const parsedLimit = Math.min(Math.max(Number(limit) || 200, 1), 500);
     const now = new Date();
 
+    // Ensure this account has its Thor Bot + bot chat (idempotent, best-effort).
+    try {
+      await botService.getOrCreateBotForUser(userId);
+    } catch (botErr) {
+      console.error('[ChatController.syncDelta] Bot ensure failed:', botErr.message);
+    }
+
     const chatQuery = { participants: userId };
     if (chatId && mongoose.Types.ObjectId.isValid(chatId)) {
       chatQuery._id = chatId;
@@ -307,6 +371,8 @@ exports.syncDelta = async (req, res) => {
       .lean();
 
     chats.sort((a, b) => {
+      if (a.isBotChat && !b.isBotChat) return -1;
+      if (!a.isBotChat && b.isBotChat) return 1;
       const aPinned = a.pinnedBy && a.pinnedBy.some((p) => p.toString() === userId.toString());
       const bPinned = b.pinnedBy && b.pinnedBy.some((p) => p.toString() === userId.toString());
       if (aPinned && !bPinned) return -1;
@@ -522,6 +588,7 @@ exports.getOrCreateConversation = async (req, res) => {
     // Check if conversation already exists between these 2 users
     let chat = await PrivateChat.findOne({
       participants: { $all: [currentUserId, recipientId], $size: 2 },
+      isGroup: { $ne: true },
     }).populate('participants', USER_PUBLIC_FIELDS);
 
     if (!chat) {
@@ -750,7 +817,7 @@ exports.getMessages = async (req, res) => {
     const otherParticipantId = Array.isArray(chat.participants)
       ? chat.participants.find((p) => p && p.toString() !== userId.toString())
       : null;
-    if (otherParticipantId && User && typeof User.findById === 'function') {
+    if (!chat.isGroup && otherParticipantId && User && typeof User.findById === 'function') {
       try {
         const q = User.findById(otherParticipantId);
         const selected =
@@ -835,16 +902,37 @@ exports.sendMessage = async (req, res) => {
       return res.status(403).json({ error: 'Not authorized in this conversation' });
     }
 
+    const isGroup = !!chat.isGroup;
+
+    // Group moderation + denormalised sender name. The name is stored on the
+    // message so group bubbles can label each sender without populating the
+    // whole member list.
+    let senderName = '';
+    if (isGroup) {
+      const senderDoc = await User.findById(senderId).select('displayName username');
+      senderName = String(
+        senderDoc?.displayName || senderDoc?.username || req.user.username || ''
+      ).slice(0, 100);
+
+      const mod = groupService.moderateOutgoing({
+        chat,
+        text: trimmedText,
+        isAdmin: groupService.isAdmin(chat, senderId),
+      });
+      if (!mod.ok) {
+        return res.status(403).json({ error: mod.error, code: mod.code });
+      }
+    }
+
     const recipientId = chat.participants.find(
       (p) => p.toString() !== senderId.toString()
     );
     const recipientIdStr = recipientId ? recipientId.toString() : '';
 
     // Optional status context: a reaction/comment on the OTHER participant's
-    // profile status. The chat message keeps the status id so tapping the
-    // bubble can reopen that exact status.
+    // profile status. Only meaningful in a 1-on-1 chat.
     let statusContext = null;
-    if (statusId || statusAction) {
+    if (!isGroup && (statusId || statusAction)) {
       if (!statusId || !mongoose.Types.ObjectId.isValid(statusId)) {
         return res.status(400).json({ error: 'A valid statusId is required' });
       }
@@ -963,6 +1051,7 @@ exports.sendMessage = async (req, res) => {
     const message = await Message.create({
       chatId,
       senderId,
+      senderName: senderName || '',
       text: trimmedText || (messageType === 'voice' ? `🎤 Voice message (${voiceDuration || 2}s)` : ''),
       imageUrl: finalImageUrl,
       fileUrl: finalFileUrl,
@@ -1020,9 +1109,26 @@ exports.sendMessage = async (req, res) => {
       },
     };
     // Atomic unread bump: `unreadCounts` is a Map stored as {"<userId>": n},
-    // so the dotted path increments exactly the recipient's counter.
-    if (recipientIdStr) {
+    // so the dotted path increments exactly the recipient's counter. In a group
+    // every other member gets one unread.
+    if (isGroup) {
+      const inc = {};
+      for (const p of chat.participants) {
+        const pid = p.toString();
+        if (pid !== senderId.toString()) inc[`unreadCounts.${pid}`] = 1;
+      }
+      if (Object.keys(inc).length) chatUpdate.$inc = inc;
+    } else if (recipientIdStr) {
       chatUpdate.$inc = { [`unreadCounts.${recipientIdStr}`]: 1 };
+    }
+
+    // Auto-pin the newest admin message in groups that opt into it.
+    if (
+      isGroup &&
+      chat.groupSettings?.autoPin &&
+      groupService.isAdmin(chat, senderId)
+    ) {
+      chatUpdate.$set.pinnedMessage = message._id;
     }
 
     // Record the status interaction alongside the chat metadata update. A
@@ -1076,25 +1182,65 @@ exports.sendMessage = async (req, res) => {
       req.waitUntil(fanoutTask);
     }
 
-    // Send FCM push notification in the background so it never blocks the
-    // sender's HTTP 201 response (Google OAuth + FCM REST can take 1-3s).
-    if (recipientId) {
+    // Send FCM push notifications in the background so they never block the
+    // sender's HTTP 201 response. In a group every other member is notified.
+    const pushRecipients = isGroup
+      ? chat.participants.filter((p) => p.toString() !== senderId.toString())
+      : recipientId
+        ? [recipientId]
+        : [];
+    if (pushRecipients.length) {
       const pushTask = (async () => {
         try {
-          const recUser = await User.findById(recipientId).select('fcmToken username displayName');
-          if (recUser && recUser.fcmToken) {
-            await fcmService.sendStealthNotification(recUser.fcmToken, {
-              chatId: chat._id,
-              messageId: message._id,
-              senderName: req.user.username || 'Safe User',
-            });
-          }
+          const recUsers = await User.find({ _id: { $in: pushRecipients } }).select(
+            'fcmToken'
+          );
+          await Promise.all(
+            recUsers
+              .filter((u) => u.fcmToken)
+              .map((u) =>
+                fcmService
+                  .sendStealthNotification(u.fcmToken, {
+                    chatId: chat._id,
+                    messageId: message._id,
+                    senderName: senderName || req.user.username || 'Safe User',
+                  })
+                  .catch(() => {})
+              )
+          );
         } catch (err) {
           console.error('[FCM push error]:', err.message);
         }
       })();
       if (typeof req.waitUntil === 'function') {
         req.waitUntil(pushTask);
+      }
+    }
+
+    // Away auto-reply: if the recipient has it enabled and is offline, send one
+    // automatic reply on their behalf. 1-on-1 only — groups never auto-reply.
+    if (!isGroup) {
+      const autoReplyTask = autoReplyService.maybeAutoReply({
+        chat,
+        senderId,
+        incomingMessage: message,
+      });
+      if (typeof req.waitUntil === 'function') {
+        req.waitUntil(autoReplyTask);
+      }
+    }
+
+    // Thor Bot AI: when the owner writes in their bot chat and AI chat is on,
+    // the assistant answers with an LLM reply (NVIDIA NIM). Bot chats only —
+    // this never fires for normal 1-on-1 chats or groups.
+    if (!isGroup && chat.isBotChat) {
+      const aiReplyTask = aiReplyService.maybeAIReply({
+        chat,
+        senderId,
+        incomingMessage: message,
+      });
+      if (typeof req.waitUntil === 'function') {
+        req.waitUntil(aiReplyTask);
       }
     }
 

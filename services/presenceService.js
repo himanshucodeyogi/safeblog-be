@@ -149,7 +149,7 @@ async function markUserOnline(
     const selected =
       typeof q.select === 'function'
         ? q.select(
-            'isOnline lastActiveDate onlineUntil presenceUpdatedAt lastPresenceClientId lastPresenceClientTs activeSseConnections'
+            'isOnline lastActiveDate onlineUntil presenceUpdatedAt lastPresenceClientId lastPresenceClientTs activeSseConnections ghostMode'
           )
         : q;
     existing = await runQuery(selected);
@@ -172,12 +172,13 @@ async function markUserOnline(
   }
 
   const wasOnline = existing ? computeUserPresence(existing, nowMs).isOnline : false;
+  const ghost = !!(existing && existing.ghostMode === true);
 
   const setFields = {
-    isOnline: true,
+    isOnline: !ghost,
     lastActiveDate: now,
     presenceUpdatedAt: now,
-    onlineUntil,
+    onlineUntil: ghost ? null : onlineUntil,
   };
   if (clientId && clientTs > 0) {
     setFields.lastPresenceClientId = clientId;
@@ -221,7 +222,7 @@ async function markUserOnline(
     }
   }
 
-  if (!wasOnline) {
+  if (!wasOnline && !ghost) {
     const contactIds = await getContactParticipantIds(userId);
     if (contactIds.length > 0) {
       sseService.broadcastPresence(
@@ -237,9 +238,9 @@ async function markUserOnline(
 
   return {
     ignored: false,
-    isOnline: true,
+    isOnline: !ghost,
     lastSeen: now,
-    onlineUntil,
+    onlineUntil: ghost ? null : onlineUntil,
   };
 }
 
@@ -250,7 +251,12 @@ async function refreshSseConnection(userId, connId) {
   const onlineUntil = new Date(nowMs + PRESENCE_ONLINE_WINDOW_MS);
 
   await User.updateOne(
-    { _id: userId, 'activeSseConnections.connId': connId },
+    {
+      _id: userId,
+      'activeSseConnections.connId': connId,
+      // Ghost mode: keep the connection alive but never advertise presence.
+      ghostMode: { $ne: true },
+    },
     {
       $set: {
         isOnline: true,
