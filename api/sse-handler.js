@@ -23,6 +23,7 @@ const ensureDatabase = require('./db-global.js');
 const { JWT_SECRET } = require('../middleware/auth');
 const sseService = require('../services/sseService');
 const presenceService = require('../services/presenceService');
+const callService = require('../services/callService');
 
 const encoder = new TextEncoder();
 
@@ -156,6 +157,7 @@ async function handleChatStream(request, ctx = null) {
   let onSameInstanceReaction = null;
   let onSameInstanceMessageEdit = null;
   let onSameInstancePresence = null;
+  let onSameInstanceCallSignal = null;
 
   const cleanup = () => {
     if (cleanedUp) return;
@@ -168,6 +170,7 @@ async function handleChatStream(request, ctx = null) {
     if (onSameInstanceReaction) sseService.off('message_reaction', onSameInstanceReaction);
     if (onSameInstanceMessageEdit) sseService.off('message_edit', onSameInstanceMessageEdit);
     if (onSameInstancePresence) sseService.off('presence', onSameInstancePresence);
+    if (onSameInstanceCallSignal) sseService.off('call_signal', onSameInstanceCallSignal);
 
     const disconnectTask = presenceService
       .handleSseDisconnect(userId, connId, { registerPromise })
@@ -335,6 +338,12 @@ async function handleChatStream(request, ctx = null) {
       };
       sseService.on('presence', onSameInstancePresence);
 
+      // Voice/video call signalling (invite / offer / answer / ice / status):
+      // instant on this node, MongoDB poll for signals created on other nodes.
+      const callPump = callService.createSignalPump(userId, send);
+      onSameInstanceCallSignal = (sig) => callPump.onSignal(sig);
+      sseService.on('call_signal', onSameInstanceCallSignal);
+
       // Keep-alive ping every 10s (detects dead sockets faster & keeps proxies open);
       // refresh DB connection lease every 20s.
       pingInterval = setInterval(() => {
@@ -351,6 +360,11 @@ async function handleChatStream(request, ctx = null) {
         try {
           tickCount += 1;
           const now = new Date();
+
+          // Call signals first: they are the most latency-sensitive event.
+          if (tickCount % 2 === 0) {
+            await withTimeout(callPump.poll().catch(() => {}), 3000);
+          }
           const querySince = hasPolledOnce
             ? new Date(lastCheckedTime.getTime() - 2000)
             : lastCheckedTime;

@@ -6,6 +6,7 @@ const {
   Status,
   StatusInteraction,
   CallLog,
+  CallSignal,
 } = require('../models');
 const sseService = require('../services/sseService');
 const fcmService = require('../services/fcmService');
@@ -18,6 +19,7 @@ const autoReplyService = require('../services/autoReplyService');
 const aiReplyService = require('../services/aiReplyService');
 const groupService = require('../services/groupService');
 const privacyService = require('../services/privacyService');
+const callService = require('../services/callService');
 
 // Telegram-style profile palette (must stay in sync with the Flutter app).
 const PROFILE_COLOR_KEYS = [
@@ -1763,6 +1765,14 @@ exports.streamChatSSE = async (req, res) => {
   };
   sseService.on('presence', onSameInstancePresence);
 
+  // Voice/video call signalling: instant on this instance, DB poll across
+  // instances (the poll runs inside dbSyncInterval below).
+  const callPump = callService.createSignalPump(userId, (event, data) =>
+    sseService.sendEventToClient(res, event, data)
+  );
+  const onSameInstanceCallSignal = (sig) => callPump.onSignal(sig);
+  sseService.on('call_signal', onSameInstanceCallSignal);
+
   const presenceRefreshInterval = setInterval(() => {
     if (!cleanedUp) {
       presenceService.refreshSseConnection(userId, connId).catch(() => {});
@@ -1774,6 +1784,7 @@ exports.streamChatSSE = async (req, res) => {
     isChecking = true;
 
     try {
+      await callPump.poll().catch(() => {});
       const now = new Date();
 
       // 1. Find user's active conversations
@@ -1963,6 +1974,7 @@ exports.streamChatSSE = async (req, res) => {
     sseService.off('typing', onSameInstanceTyping);
     sseService.off('message_edit', onSameInstanceMessageEdit);
     sseService.off('presence', onSameInstancePresence);
+    sseService.off('call_signal', onSameInstanceCallSignal);
     removeClient();
     presenceService
       .handleSseDisconnect(userId, connId, { registerPromise })
@@ -2552,9 +2564,43 @@ async function buildUserMap(userIds) {
   return map;
 }
 
+/** Mark calls nobody answered in time as missed (lazy; no cron needed). */
+async function expireStaleCalls(userId) {
+  try {
+    const cutoff = new Date(
+      Date.now() - callService.RING_TIMEOUT_MS - callService.RING_TIMEOUT_GRACE_MS
+    );
+    await CallLog.updateMany(
+      {
+        status: 'ringing',
+        createdAt: { $lt: cutoff },
+        $or: [{ callerId: userId }, { calleeId: userId }],
+      },
+      { $set: { status: 'missed', endedAt: new Date() } }
+    );
+  } catch (_) {}
+}
+
+/** Fire a call push (incoming / cancel) at the callee without blocking the response. */
+function pushCallNotification(req, calleeId, params) {
+  const task = (async () => {
+    try {
+      const u = await User.findById(calleeId).select('fcmToken').lean();
+      if (u && u.fcmToken) {
+        await fcmService.sendCallNotification(u.fcmToken, params);
+      }
+    } catch (err) {
+      console.error('[ChatController.callPush] Error:', err.message);
+    }
+  })();
+  if (req && typeof req.waitUntil === 'function') req.waitUntil(task);
+  return task;
+}
+
 /**
  * POST /api/chat/calls  Body: { calleeId, type }
- * Honours the callee's "Who can call me" audience and records the attempt.
+ * Honours the callee's "Who can call me" audience, records the attempt and
+ * rings the callee (SSE signal for live apps + FCM push for backgrounded ones).
  */
 exports.createCall = async (req, res) => {
   try {
@@ -2569,22 +2615,31 @@ exports.createCall = async (req, res) => {
 
     const callee = await User.findById(calleeId).select('username isBot privacy');
     if (!callee) return res.status(404).json({ error: 'User not found' });
-
-    // Privacy: "Who can call me" — participants always count as contacts, so
-    // only an explicit Nobody (without an always-share exception) blocks.
-    if (callee.isBot !== true) {
-      const contactIds = await privacyService.contactIdsFor(callerId, [calleeId]);
-      const allowed = privacyService.canView(callee.privacy, 'calls', callerId, {
-        isContact: contactIds.has(String(calleeId)),
-      });
-      if (!allowed) {
-        return res.status(403).json({
-          success: false,
-          code: 'CALLS_BLOCKED',
-          error: 'This person does not accept calls from you.',
-        });
-      }
+    if (callee.isBot === true) {
+      return res.status(400).json({ error: 'Thor Bot cannot take calls.' });
     }
+
+    // Privacy: "Who can call me" - participants always count as contacts, so
+    // only an explicit Nobody (without an always-share exception) blocks.
+    const contactIds = await privacyService.contactIdsFor(callerId, [calleeId]);
+    const allowed = privacyService.canView(callee.privacy, 'calls', callerId, {
+      isContact: contactIds.has(String(calleeId)),
+    });
+    if (!allowed) {
+      return res.status(403).json({
+        success: false,
+        code: 'CALLS_BLOCKED',
+        error: 'This person does not accept calls from you.',
+      });
+    }
+
+    await expireStaleCalls(callerId);
+
+    // A caller can only have one outgoing call ringing at a time.
+    await CallLog.updateMany(
+      { callerId, status: 'ringing' },
+      { $set: { status: 'missed', endedAt: new Date() } }
+    );
 
     const callType = type === 'video' ? 'video' : 'voice';
     const call = await CallLog.create({
@@ -2594,24 +2649,34 @@ exports.createCall = async (req, res) => {
       status: 'ringing',
     });
 
-    // Best-effort in-memory ring to the callee's live connections.
-    try {
-      const caller = await User.findById(callerId)
-        .select('username displayName avatarUrl profileColor emojiStatus')
-        .lean();
-      const userMap = new Map();
-      if (caller) userMap.set(callerId.toString(), caller);
-      const clientSet = sseService.clients && sseService.clients.get(String(calleeId));
-      if (clientSet) {
-        const payload = serializeCall(call, calleeId, userMap);
-        for (const client of clientSet) {
-          sseService.sendEventToClient(client.res, 'call_incoming', payload);
-        }
-      }
-    } catch (_) {}
+    const userMap = await buildUserMap([callerId, calleeId]);
 
-    const userMap = await buildUserMap([callerId]);
-    res.status(201).json({ success: true, call: serializeCall(call, callerId, userMap) });
+    // Ring the callee: persisted invite (delivered by every node's SSE stream
+    // + instantly on this node) and an FCM push for backgrounded / killed apps.
+    try {
+      await callService.pushSignal({
+        callId: call._id,
+        fromUserId: callerId,
+        toUserId: calleeId,
+        kind: 'invite',
+        payload: serializeCall(call, calleeId, userMap),
+      });
+    } catch (err) {
+      console.error('[ChatController.createCall] invite signal failed:', err.message);
+    }
+    const caller = userMap.get(String(callerId));
+    pushCallNotification(req, calleeId, {
+      kind: 'incoming_call',
+      callId: call._id,
+      callerName: caller ? caller.displayName || caller.username : 'Safe User',
+      callType,
+    });
+
+    res.status(201).json({
+      success: true,
+      call: serializeCall(call, callerId, userMap),
+      ringTimeoutSeconds: Math.round(callService.RING_TIMEOUT_MS / 1000),
+    });
   } catch (error) {
     console.error('[ChatController.createCall] Error:', error);
     res.status(500).json({ error: error.message });
@@ -2620,7 +2685,14 @@ exports.createCall = async (req, res) => {
 
 /**
  * PATCH /api/chat/calls/:callId  Body: { status, durationSeconds? }
- * The callee accepts/declines; either side can end.
+ *   accepted - callee answers (only while ringing)
+ *   declined - callee refuses (only while ringing)
+ *   missed   - caller's ring timer ran out (only while ringing)
+ *   ended    - either side hangs up; while still ringing it means
+ *              "cancelled" (caller) or "declined" (callee)
+ * Terminal states are final, so late/duplicate updates are harmless: the
+ * response always carries the call's real status and the other party gets a
+ * `status` signal only when something actually changed.
  */
 exports.updateCallStatus = async (req, res) => {
   try {
@@ -2639,21 +2711,85 @@ exports.updateCallStatus = async (req, res) => {
       return res.status(403).json({ error: 'Access denied to this call' });
     }
 
-    const allowed = ['accepted', 'declined', 'missed', 'ended'];
-    if (status && allowed.includes(status)) {
-      if ((status === 'accepted' || status === 'declined') && !isCallee) {
+    const terminal = ['declined', 'missed', 'ended'];
+    const wasRinging = call.status === 'ringing';
+    const previous = call.status;
+    const requested = ['accepted', 'declined', 'missed', 'ended'].includes(status)
+      ? status
+      : null;
+
+    if (requested && !terminal.includes(call.status)) {
+      if ((requested === 'accepted' || requested === 'declined') && !isCallee) {
         return res.status(403).json({ error: 'Only the receiver can answer a call' });
       }
-      call.status = status;
-      if (status === 'accepted') call.startedAt = new Date();
-      if (status === 'declined' || status === 'missed' || status === 'ended') {
+      if (requested === 'accepted') {
+        if (call.status === 'ringing') {
+          call.status = 'accepted';
+          call.startedAt = new Date();
+        }
+      } else if (requested === 'declined') {
+        if (call.status === 'ringing') {
+          call.status = 'declined';
+          call.endedAt = new Date();
+        }
+      } else if (requested === 'missed') {
+        if (call.status === 'ringing') {
+          call.status = 'missed';
+          call.endedAt = new Date();
+        }
+      } else if (requested === 'ended') {
+        if (call.status === 'ringing') {
+          // Hang up before it was answered.
+          call.status = isCaller ? 'missed' : 'declined';
+        } else {
+          call.status = 'ended';
+        }
         call.endedAt = new Date();
+        if (previous === 'accepted' && call.startedAt) {
+          const elapsed = Math.floor((Date.now() - new Date(call.startedAt).getTime()) / 1000);
+          call.durationSeconds = Math.max(call.durationSeconds || 0, elapsed);
+        }
       }
     }
-    if (durationSeconds !== undefined && Number.isFinite(Number(durationSeconds))) {
-      call.durationSeconds = Math.max(0, Math.floor(Number(durationSeconds)));
+    if (
+      durationSeconds !== undefined &&
+      Number.isFinite(Number(durationSeconds)) &&
+      call.status === 'ended'
+    ) {
+      call.durationSeconds = Math.max(
+        call.durationSeconds || 0,
+        Math.floor(Number(durationSeconds))
+      );
     }
-    await call.save();
+
+    const changed = call.status !== previous;
+    if (changed || call.isModified()) await call.save();
+
+    if (changed) {
+      const otherId = isCaller ? call.calleeId : call.callerId;
+      try {
+        await callService.pushSignal({
+          callId: call._id,
+          fromUserId: userId,
+          toUserId: otherId,
+          kind: 'status',
+          payload: {
+            status: call.status,
+            durationSeconds: call.durationSeconds || 0,
+          },
+        });
+      } catch (err) {
+        console.error('[ChatController.updateCallStatus] signal failed:', err.message);
+      }
+      // Caller gave up while the callee's phone was still ringing: silence it.
+      if (wasRinging && isCaller) {
+        pushCallNotification(req, otherId, {
+          kind: 'call_cancel',
+          callId: call._id,
+          callType: call.type,
+        });
+      }
+    }
 
     const userMap = await buildUserMap([call.callerId, call.calleeId]);
     res.status(200).json({ success: true, call: serializeCall(call, userId, userMap) });
@@ -2663,10 +2799,134 @@ exports.updateCallStatus = async (req, res) => {
   }
 };
 
-/** GET /api/chat/calls — the caller/callee's recent call history. */
+/**
+ * POST /api/chat/calls/:callId/signal  Body: { kind: offer|answer|ice, payload }
+ * Relays WebRTC signalling to the other participant.
+ */
+exports.postCallSignal = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { callId } = req.params;
+    const { kind, payload } = req.body || {};
+    if (!mongoose.Types.ObjectId.isValid(callId)) {
+      return res.status(400).json({ error: 'A valid callId is required' });
+    }
+    if (!['offer', 'answer', 'ice'].includes(kind)) {
+      return res.status(400).json({ error: 'kind must be offer, answer or ice' });
+    }
+    let size = 0;
+    try {
+      size = JSON.stringify(payload === undefined ? null : payload).length;
+    } catch (_) {
+      return res.status(400).json({ error: 'Invalid payload' });
+    }
+    if (size > 64 * 1024) {
+      return res.status(413).json({ error: 'Signal too large' });
+    }
+
+    const call = await CallLog.findById(callId).select('callerId calleeId status');
+    if (!call) return res.status(404).json({ error: 'Call not found' });
+    const isCaller = String(call.callerId) === String(userId);
+    const isCallee = String(call.calleeId) === String(userId);
+    if (!isCaller && !isCallee) {
+      return res.status(403).json({ error: 'Access denied to this call' });
+    }
+    if (['declined', 'missed', 'ended'].includes(call.status)) {
+      return res.status(409).json({ error: 'Call is over', status: call.status });
+    }
+    if (kind === 'offer' && !isCaller) {
+      return res.status(403).json({ error: 'Only the caller sends the offer' });
+    }
+    if (kind === 'answer' && !isCallee) {
+      return res.status(403).json({ error: 'Only the receiver sends the answer' });
+    }
+
+    await callService.pushSignal({
+      callId: call._id,
+      fromUserId: userId,
+      toUserId: isCaller ? call.calleeId : call.callerId,
+      kind,
+      payload: payload === undefined ? null : payload,
+    });
+    res.status(200).json({ success: true });
+  } catch (error) {
+    console.error('[ChatController.postCallSignal] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * GET /api/chat/calls/signals?since=<ISO>
+ * Polling fallback for when the SSE stream is down mid-call.
+ */
+exports.getCallSignals = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const sinceRaw = req.query && req.query.since;
+    let since = sinceRaw ? new Date(sinceRaw) : new Date(Date.now() - 60 * 1000);
+    if (Number.isNaN(since.getTime())) since = new Date(Date.now() - 60 * 1000);
+    const signals = await CallSignal.find({
+      toUserId: userId,
+      createdAt: { $gt: since },
+    })
+      .sort({ createdAt: 1 })
+      .limit(300)
+      .lean();
+    res.status(200).json({
+      success: true,
+      serverTime: new Date().toISOString(),
+      signals: signals.map((s) => callService.toPlainSignal(s)),
+    });
+  } catch (error) {
+    console.error('[ChatController.getCallSignals] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * GET /api/chat/calls/pending
+ * Calls that are ringing for this user right now (used after the app is
+ * opened from the incoming-call notification and unlocked).
+ */
+exports.getPendingCalls = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const cutoff = new Date(Date.now() - callService.RING_TIMEOUT_MS - 5000);
+    const calls = await CallLog.find({
+      calleeId: userId,
+      status: 'ringing',
+      createdAt: { $gt: cutoff },
+    })
+      .sort({ createdAt: -1 })
+      .limit(3)
+      .lean();
+    const userMap = await buildUserMap(calls.map((c) => c.callerId));
+    res.status(200).json({
+      success: true,
+      calls: calls.map((c) => serializeCall(c, userId, userMap)),
+    });
+  } catch (error) {
+    console.error('[ChatController.getPendingCalls] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/** GET /api/chat/calls/ice - STUN/TURN servers for the call's peer connection. */
+exports.getCallIceServers = async (req, res) => {
+  try {
+    const result = await callService.getIceServers();
+    res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    console.error('[ChatController.getCallIceServers] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/** GET /api/chat/calls - the caller/callee's recent call history. */
 exports.listCalls = async (req, res) => {
   try {
     const userId = req.user.userId;
+    await expireStaleCalls(userId);
     const calls = await CallLog.find({
       $or: [{ callerId: userId }, { calleeId: userId }],
     })

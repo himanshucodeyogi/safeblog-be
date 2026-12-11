@@ -282,6 +282,11 @@ chat.post('/messages/:messageId/forward', handler(chatController.forwardMessage)
 // Voice / video calls (signalling + history; honours the "Calls" audience)
 chat.get('/calls', handler(chatController.listCalls));
 chat.post('/calls', handler(chatController.createCall));
+// NOTE: the fixed GET paths below must stay above anything with /:callId.
+chat.get('/calls/ice', handler(chatController.getCallIceServers));
+chat.get('/calls/pending', handler(chatController.getPendingCalls));
+chat.get('/calls/signals', handler(chatController.getCallSignals));
+chat.post('/calls/:callId/signal', handler(chatController.postCallSignal));
 chat.patch('/calls/:callId', handler(chatController.updateCallStatus));
 
 // Profile gifts (honour the recipient's messaging audience)

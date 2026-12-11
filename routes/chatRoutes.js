@@ -130,6 +130,11 @@ router.post('/messages/:messageId/forward', chatController.forwardMessage);
 // Voice / video calls (signalling + history; honours the "Calls" audience)
 router.get('/calls', chatController.listCalls);
 router.post('/calls', chatController.createCall);
+// NOTE: the fixed GET paths below must stay above anything with /:callId.
+router.get('/calls/ice', chatController.getCallIceServers);
+router.get('/calls/pending', chatController.getPendingCalls);
+router.get('/calls/signals', chatController.getCallSignals);
+router.post('/calls/:callId/signal', chatController.postCallSignal);
 router.patch('/calls/:callId', chatController.updateCallStatus);
 
 // Profile gifts (honour the recipient's messaging audience)

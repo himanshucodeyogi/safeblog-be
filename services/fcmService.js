@@ -262,9 +262,51 @@ async function sendBlogPostNotification(fcmToken, { blogId, authorName, blogTitl
   }
 }
 
+/**
+ * Data-only, high-priority push for the call lifecycle.
+ *   kind 'incoming_call' - wakes the app so it can ring (full-screen alert)
+ *   kind 'call_cancel'   - the caller hung up / it timed out; stop ringing
+ * No `notification` block: the app's background handler draws the ringing UI.
+ */
+async function sendCallNotification(
+  fcmToken,
+  { kind = 'incoming_call', callId, callerName, callType } = {}
+) {
+  if (!fcmToken || !callId) return false;
+  if (!initFirebase()) return false;
+
+  const message = {
+    token: fcmToken,
+    data: {
+      type: kind,
+      callId: callId.toString(),
+      callerName: String(callerName || 'Safe User'),
+      callType: callType === 'video' ? 'video' : 'voice',
+      timestamp: new Date().toISOString(),
+    },
+    android: { priority: 'high' },
+  };
+
+  try {
+    if (isWorkersRuntime()) {
+      const { sendMessage } = require('./fcm-http');
+      const serviceAccount = loadServiceAccount();
+      if (!serviceAccount) return false;
+      await sendMessage(serviceAccount, message);
+      return true;
+    }
+    await getMessaging().send(message);
+    return true;
+  } catch (error) {
+    console.error('[FCMService] Error sending call push:', error.message);
+    return false;
+  }
+}
+
 module.exports = {
   initFirebase,
   sendStealthNotification,
   sendBlogPostNotification,
+  sendCallNotification,
   getRandomGhostPrompt,
 };
