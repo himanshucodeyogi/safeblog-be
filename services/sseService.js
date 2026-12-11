@@ -153,16 +153,45 @@ class SSEService extends EventEmitter {
 
   /**
    * Broadcast a user's real-time online/offline presence change to contacts.
+   *
+   * `presenceEvent.hiddenFor` (optional list of user ids) marks recipients who
+   * are not allowed to see the owner's last-seen time; they receive an
+   * "offline / no last seen" payload instead of the real one.
    */
   broadcastPresence(presenceEvent, participantIds = []) {
-    this.emit('presence', presenceEvent, participantIds);
+    const base = presenceEvent || {};
+    const hidden =
+      Array.isArray(base.hiddenFor) && base.hiddenFor.length > 0
+        ? new Set(base.hiddenFor.map((x) => x.toString()))
+        : null;
+
+    const clean = (source) => ({
+      userId: source.userId,
+      isOnline: !!source.isOnline,
+      lastSeen: source.lastSeen || null,
+      onlineUntil: source.onlineUntil || null,
+      onlineTtlMs: source.onlineTtlMs || 0,
+      timestamp: source.timestamp || new Date().toISOString(),
+    });
+
+    this.emit('presence', base, participantIds);
 
     participantIds.forEach((participantId) => {
       const pidStr = participantId.toString();
       if (this.clients.has(pidStr)) {
+        const payload =
+          hidden && hidden.has(pidStr)
+            ? clean({
+                ...base,
+                isOnline: false,
+                lastSeen: null,
+                onlineUntil: null,
+                onlineTtlMs: 0,
+              })
+            : clean(base);
         const clientSet = this.clients.get(pidStr);
         for (const client of clientSet) {
-          this.sendEventToClient(client.res, 'presence', presenceEvent);
+          this.sendEventToClient(client.res, 'presence', payload);
         }
       }
     });

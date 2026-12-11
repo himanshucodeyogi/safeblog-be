@@ -133,6 +133,19 @@ const MessageSchema = new mongoose.Schema(
       default: '',
       maxlength: 100,
     },
+    // When set, this message was forwarded from another chat. The attribution
+    // name is only kept when the ORIGINAL sender's "Forwarded messages"
+    // audience allows the destination to see it.
+    forwardedFrom: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    forwardedFromName: {
+      type: String,
+      default: '',
+      maxlength: 100,
+    },
     editedAt: {
       type: Date,
       default: null,

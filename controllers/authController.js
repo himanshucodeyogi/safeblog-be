@@ -125,12 +125,17 @@ const publicUser = (user) => ({
   bio: user.bio || '',
   profileColor: user.profileColor || '',
   emojiStatus: user.emojiStatus || '',
+  phoneNumber: user.phoneNumber || '',
+  birthday: user.birthday || '',
+  savedMusic: Array.isArray(user.savedMusic) ? user.savedMusic : [],
 });
 
 const normalizePin = (pin) => (pin === undefined || pin === null ? '' : String(pin).trim());
 const isValidPin = (pin) => /^\d{4}$/.test(normalizePin(pin));
 const isValidUsername = (username) => /^[a-zA-Z0-9_]{3,30}$/.test(username);
 const isValidEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+const isValidBirthday = (value) =>
+  /^\d{4}-\d{2}-\d{2}$/.test(value) || /^\d{2}-\d{2}$/.test(value);
 
 /**
  * Register a new user with Dual-PIN setup
@@ -689,7 +694,7 @@ exports.getMe = async (req, res) => {
  */
 exports.updateProfile = async (req, res) => {
   try {
-    const { username, displayName, bio, avatarUrl, profileColor, emojiStatus } = req.body || {};
+    const { username, displayName, bio, avatarUrl, profileColor, emojiStatus, phoneNumber, birthday, savedMusic } = req.body || {};
 
     const user = await User.findById(req.user.userId);
     if (!user) {
@@ -752,6 +757,41 @@ exports.updateProfile = async (req, res) => {
         return res.status(400).json({ error: 'Emoji status is too long' });
       }
       user.emojiStatus = emoji;
+    }
+
+    if (phoneNumber !== undefined) {
+      const phone = String(phoneNumber).trim();
+      // Keep only characters a phone number can contain.
+      if (!/^[+()\-\s\d]{0,24}$/.test(phone)) {
+        return res.status(400).json({ error: 'Please enter a valid phone number' });
+      }
+      user.phoneNumber = phone;
+    }
+
+    if (birthday !== undefined) {
+      const value = String(birthday).trim();
+      if (value && !isValidBirthday(value)) {
+        return res.status(400).json({
+          error: 'Birthday must be in YYYY-MM-DD or MM-DD format',
+        });
+      }
+      user.birthday = value;
+    }
+
+    if (savedMusic !== undefined) {
+      if (!Array.isArray(savedMusic)) {
+        return res.status(400).json({ error: 'savedMusic must be a list' });
+      }
+      if (savedMusic.length > 30) {
+        return res.status(400).json({ error: 'You can save up to 30 tracks' });
+      }
+      user.savedMusic = savedMusic
+        .map((item) => ({
+          title: String(item?.title || '').trim().slice(0, 120),
+          artist: String(item?.artist || '').trim().slice(0, 120),
+          url: String(item?.url || '').trim().slice(0, 500),
+        }))
+        .filter((item) => item.title || item.artist || item.url);
     }
 
     await user.save();

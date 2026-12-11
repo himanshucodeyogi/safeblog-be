@@ -8,6 +8,7 @@
 const mongoose = require('mongoose');
 const { PrivateChat, User } = require('../models');
 const groupService = require('../services/groupService');
+const privacyService = require('../services/privacyService');
 
 const USER_PUBLIC_FIELDS =
   'username displayName avatarUrl bio profileColor emojiStatus isBot';
@@ -268,8 +269,26 @@ exports.addMembers = async (req, res) => {
 
     const existing = new Set(chat.participants.map((p) => String(p)));
     const toAdd = ids.filter((id) => !existing.has(String(id)));
+    const notAllowed = [];
     if (toAdd.length) {
-      const validUsers = await User.find({ _id: { $in: toAdd } }).select('_id');
+      const candidates = await User.find({ _id: { $in: toAdd } }).select(
+        '_id privacy'
+      );
+      // Privacy: honour each person's "Who can invite me to groups" audience.
+      const contactIds = await privacyService.contactIdsFor(
+        userId,
+        candidates.map((u) => u._id)
+      );
+      const validUsers = candidates.filter((u) => {
+        const allowed = privacyService.canView(
+          u.privacy,
+          'invites',
+          userId,
+          { isContact: contactIds.has(u._id.toString()) }
+        );
+        if (!allowed) notAllowed.push(u._id.toString());
+        return allowed;
+      });
       const validIds = validUsers.map((u) => u._id);
       if (validIds.length) {
         chat.participants.push(...validIds);
@@ -280,6 +299,7 @@ exports.addMembers = async (req, res) => {
     const populated = await chat.populate('participants', USER_PUBLIC_FIELDS);
     res.status(200).json({
       success: true,
+      notAllowed,
       group: serializeGroup(populated, userId, {
         includeCode: true,
         members: serializeMembers(populated.participants),

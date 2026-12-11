@@ -5,6 +5,7 @@ const {
   BlogNotification,
 } = require('../models');
 const fcmService = require('../services/fcmService');
+const privacyService = require('../services/privacyService');
 
 // Daily prompt master repository (Matches Screenshots 1 & 5)
 const DAILY_PROMPTS = [
@@ -1463,16 +1464,97 @@ exports.getUserProfile = async (req, res) => {
     const decoratedSaved = decorateBlogs(saved, viewerId);
     const decoratedDrafts = decorateBlogs(drafts, viewerId);
 
+    // Privacy: hide the photo / bio from people the owner restricted. The
+    // owner always sees their own profile in full.
+    const contactIds =
+      viewerId && !isOwner
+        ? await privacyService.contactIdsFor(viewerId, [targetUserId])
+        : new Set();
+    const privacyOpts = {
+      isContact: contactIds.has(targetUserId.toString()),
+      isSelf: isOwner,
+    };
+    const showPhoto = privacyService.canView(
+      user.privacy,
+      'profilePhoto',
+      viewerId,
+      privacyOpts
+    );
+    const showBio = privacyService.canView(
+      user.privacy,
+      'bio',
+      viewerId,
+      privacyOpts
+    );
+
     res.status(200).json({
       success: true,
       profile: {
         id: user._id,
         username: user.username,
         displayName: user.displayName || user.username,
-        bio: user.bio,
-        avatarUrl: user.avatarUrl,
-        profileColor: user.profileColor,
-        emojiStatus: user.emojiStatus,
+        bio: showBio ? user.bio : '',
+        avatarUrl: showPhoto ? user.avatarUrl : '',
+        profileColor: showPhoto ? user.profileColor : '',
+        emojiStatus: showPhoto ? user.emojiStatus : '',
+        photoHidden: !showPhoto,
+        bioHidden: !showBio,
+        phoneNumber: privacyService.canView(
+          user.privacy,
+          'phoneNumber',
+          viewerId,
+          privacyOpts
+        )
+          ? user.phoneNumber || ''
+          : '',
+        phoneHidden: !privacyService.canView(
+          user.privacy,
+          'phoneNumber',
+          viewerId,
+          privacyOpts
+        ),
+        birthday: privacyService.canView(
+          user.privacy,
+          'birthday',
+          viewerId,
+          privacyOpts
+        )
+          ? user.birthday || ''
+          : '',
+        birthdayHidden: !privacyService.canView(
+          user.privacy,
+          'birthday',
+          viewerId,
+          privacyOpts
+        ),
+        savedMusic: privacyService.canView(
+          user.privacy,
+          'savedMusic',
+          viewerId,
+          privacyOpts
+        )
+          ? user.savedMusic || []
+          : [],
+        savedMusicHidden: !privacyService.canView(
+          user.privacy,
+          'savedMusic',
+          viewerId,
+          privacyOpts
+        ),
+        gifts: privacyService.canView(
+          user.privacy,
+          'gifts',
+          viewerId,
+          privacyOpts
+        )
+          ? user.gifts || []
+          : [],
+        giftsHidden: !privacyService.canView(
+          user.privacy,
+          'gifts',
+          viewerId,
+          privacyOpts
+        ),
         initials: (user.displayName || user.username)
           .substring(0, 2)
           .toUpperCase(),

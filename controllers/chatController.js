@@ -5,6 +5,7 @@ const {
   User,
   Status,
   StatusInteraction,
+  CallLog,
 } = require('../models');
 const sseService = require('../services/sseService');
 const fcmService = require('../services/fcmService');
@@ -16,6 +17,7 @@ const botService = require('../services/botService');
 const autoReplyService = require('../services/autoReplyService');
 const aiReplyService = require('../services/aiReplyService');
 const groupService = require('../services/groupService');
+const privacyService = require('../services/privacyService');
 
 // Telegram-style profile palette (must stay in sync with the Flutter app).
 const PROFILE_COLOR_KEYS = [
@@ -23,7 +25,7 @@ const PROFILE_COLOR_KEYS = [
 ];
 
 const USER_PUBLIC_FIELDS =
-  'username displayName avatarUrl bio profileColor emojiStatus lastActiveDate isOnline onlineUntil presenceUpdatedAt isBot botOwner botEnabled botSendAsUser botDisplayName';
+  'username displayName avatarUrl bio profileColor emojiStatus phoneNumber birthday savedMusic gifts lastActiveDate isOnline onlineUntil presenceUpdatedAt isBot botOwner botEnabled botSendAsUser botDisplayName privacy';
 
 const REPLY_POPULATE_FIELDS =
   'text senderId imageUrl messageType fileName fileMimeType voiceDuration';
@@ -121,7 +123,7 @@ function buildContactView(chat, userId) {
   const nowMs = Date.now();
   const presence = presenceService.computeUserPresence(otherParticipant, nowMs);
 
-  return {
+  const view = {
     id: otherParticipant?._id,
     username: otherParticipant?.username || 'Unknown',
     displayName: effectiveName,
@@ -156,7 +158,21 @@ function buildContactView(chat, userId) {
     isBot: !!otherParticipant?.isBot,
     botSendAsUser: !!otherParticipant?.botSendAsUser,
     botEnabled: otherParticipant?.botEnabled !== false,
+    // Extra profile fields (each gated by its own audience below).
+    phoneNumber: otherParticipant?.phoneNumber || '',
+    birthday: otherParticipant?.birthday || '',
+    savedMusic: Array.isArray(otherParticipant?.savedMusic)
+      ? otherParticipant.savedMusic
+      : [],
+    gifts: Array.isArray(otherParticipant?.gifts) ? otherParticipant.gifts : [],
   };
+
+  // Server-side privacy: hide the photo / bio / last seen the owner restricted,
+  // so another app genuinely cannot read what was hidden.
+  privacyService.redactContactView(view, otherParticipant?.privacy, userId, {
+    isContact: true,
+  });
+  return view;
 }
 
 /**
@@ -186,10 +202,28 @@ exports.searchUsers = async (req, res) => {
         { username: { $regex: '^' + cleanQuery, $options: 'i' } },
       ],
     })
-      .select('_id username displayName avatarUrl profileColor emojiStatus')
+      .select(
+        '_id username displayName avatarUrl profileColor emojiStatus phoneNumber birthday savedMusic gifts privacy'
+      )
       .limit(20);
 
-    res.status(200).json({ success: true, count: users.length, users });
+    // Hide a profile photo from people the owner restricted, and never leak
+    // the raw privacy document to clients.
+    const contactIds = await privacyService.contactIdsFor(
+      currentUserId,
+      users.map((u) => u._id)
+    );
+    const serialized = users.map((u) => {
+      const obj = typeof u.toObject === 'function' ? u.toObject() : { ...u };
+      const isContact = contactIds.has(u._id.toString());
+      privacyService.redactContactView(obj, u.privacy, currentUserId, {
+        isContact,
+      });
+      delete obj.privacy;
+      return obj;
+    });
+
+    res.status(200).json({ success: true, count: serialized.length, users: serialized });
   } catch (error) {
     console.error('[ChatController.searchUsers] Error:', error);
     res.status(500).json({ error: error.message });
@@ -822,17 +856,24 @@ exports.getMessages = async (req, res) => {
         const q = User.findById(otherParticipantId);
         const selected =
           typeof q.select === 'function'
-            ? q.select('lastActiveDate isOnline onlineUntil presenceUpdatedAt')
+            ? q.select(
+                'lastActiveDate isOnline onlineUntil presenceUpdatedAt privacy'
+              )
             : q;
         const otherUser =
           typeof selected.lean === 'function' ? await selected.lean() : await selected;
         if (otherUser) {
           const nowMs = Date.now();
           const presence = presenceService.computeUserPresence(otherUser, nowMs);
-          contactPresence = presenceService.buildPresencePayload(
-            otherParticipantId,
-            presence,
-            nowMs
+          contactPresence = privacyService.redactPresence(
+            presenceService.buildPresencePayload(
+              otherParticipantId,
+              presence,
+              nowMs
+            ),
+            otherUser.privacy,
+            userId,
+            { isContact: true }
           );
         }
       } catch (_) {}
@@ -928,6 +969,29 @@ exports.sendMessage = async (req, res) => {
       (p) => p.toString() !== senderId.toString()
     );
     const recipientIdStr = recipientId ? recipientId.toString() : '';
+
+    // Privacy: respect the recipient's "Who can send me messages / voice
+    // messages" audience. Participants of this chat always count as contacts,
+    // so only an explicit "Nobody" (without an always-share exception) blocks.
+    if (!isGroup && recipientId && typeof User.findById === 'function') {
+      const recipient = await User.findById(recipientId).select('privacy isBot');
+      if (recipient && recipient.isBot !== true) {
+        const voice = messageType === 'voice';
+        const allowed = privacyService.canMessage(recipient.privacy, senderId, {
+          isContact: true,
+          voice,
+        });
+        if (!allowed) {
+          return res.status(403).json({
+            success: false,
+            error: voice
+              ? 'This person does not accept voice messages from you.'
+              : 'This person does not accept messages from you.',
+            code: voice ? 'VOICE_MESSAGES_BLOCKED' : 'MESSAGES_BLOCKED',
+          });
+        }
+      }
+    }
 
     // Optional status context: a reaction/comment on the OTHER participant's
     // profile status. Only meaningful in a 1-on-1 chat.
@@ -1640,16 +1704,21 @@ exports.streamChatSSE = async (req, res) => {
     const lastSeenIso = event.lastSeen
       ? new Date(event.lastSeen).toISOString()
       : '';
+    const hidden =
+      Array.isArray(event.hiddenFor) &&
+      event.hiddenFor.some((x) => x && x.toString() === userId.toString());
     lastPresenceSignature.set(
       contactId,
-      `${event.isOnline ? 1 : 0}:${lastSeenIso}`
+      hidden
+        ? '0:'
+        : `${event.isOnline ? 1 : 0}:${lastSeenIso}`
     );
     sseService.sendEventToClient(res, 'presence', {
       userId: contactId,
-      isOnline: !!event.isOnline,
-      lastSeen: event.lastSeen || null,
-      onlineUntil: event.onlineUntil || null,
-      onlineTtlMs: event.onlineTtlMs || 0,
+      isOnline: hidden ? false : !!event.isOnline,
+      lastSeen: hidden ? null : event.lastSeen || null,
+      onlineUntil: hidden ? null : event.onlineUntil || null,
+      onlineTtlMs: hidden ? 0 : event.onlineTtlMs || 0,
       timestamp: event.timestamp || new Date().toISOString(),
     });
   };
@@ -1811,7 +1880,7 @@ exports.streamChatSSE = async (req, res) => {
         const contacts = await User.find({
           _id: { $in: Array.from(pollContactIds) },
         })
-          .select('_id isOnline lastActiveDate onlineUntil presenceUpdatedAt')
+          .select('_id isOnline lastActiveDate onlineUntil presenceUpdatedAt privacy')
           .lean();
         const nowMs = now.getTime();
         for (const contact of contacts) {
@@ -1826,7 +1895,12 @@ exports.streamChatSSE = async (req, res) => {
           sseService.sendEventToClient(
             res,
             'presence',
-            presenceService.buildPresencePayload(cid, presence, nowMs)
+            privacyService.redactPresence(
+              presenceService.buildPresencePayload(cid, presence, nowMs),
+              contact.privacy,
+              userId,
+              { isContact: true }
+            )
           );
         }
       }
@@ -2216,6 +2290,416 @@ exports.setSelfDestructTimer = async (req, res) => {
 
     res.status(200).json({ success: true, selfDestructTimer: chat.selfDestructTimer });
   } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Whether a forwarded message may carry the ORIGINAL author's name/account
+ * link into `destChat`. Enforced from that author's "Forwarded messages"
+ * audience; if any destination member is not allowed, the attribution is
+ * dropped and the app shows a generic "Forwarded message".
+ */
+async function canShowForwardAttribution(originalSender, destChat, forwarderId) {
+  if (!originalSender) return false;
+  const ownerId = originalSender._id.toString();
+  const others = (destChat.participants || [])
+    .map((p) => p.toString())
+    .filter((id) => id !== forwarderId.toString() && id !== ownerId);
+  if (others.length === 0) return true;
+  const contactIds = await privacyService.contactIdsFor(ownerId, others);
+  return others.every((id) =>
+    privacyService.canView(originalSender.privacy, 'forwardedMessages', id, {
+      isContact: contactIds.has(id),
+    })
+  );
+}
+
+/**
+ * POST /api/chat/messages/:messageId/forward
+ * Body: { chatId, clientMessageId? }
+ * Copies a message into another conversation, honouring the original author's
+ * "Forwarded messages" audience and the destination's messaging audience.
+ */
+exports.forwardMessage = async (req, res) => {
+  try {
+    const senderId = req.user.userId;
+    const { messageId } = req.params;
+    const { chatId, clientMessageId } = req.body || {};
+
+    if (!chatId || !mongoose.Types.ObjectId.isValid(messageId)) {
+      return res.status(400).json({ error: 'messageId and chatId are required' });
+    }
+
+    const source = await Message.findById(messageId);
+    if (!source) return res.status(404).json({ error: 'Message not found' });
+
+    const sourceChat = await PrivateChat.findById(source.chatId);
+    if (
+      !sourceChat ||
+      !sourceChat.participants.some((p) => p.toString() === senderId.toString())
+    ) {
+      return res.status(403).json({ error: 'Access denied to the source message' });
+    }
+
+    const chat = await PrivateChat.findById(chatId);
+    if (
+      !chat ||
+      !chat.participants.some((p) => p.toString() === senderId.toString())
+    ) {
+      return res.status(403).json({ error: 'Access denied to this conversation' });
+    }
+
+    const isGroup = !!chat.isGroup;
+    const recipientId = isGroup
+      ? null
+      : chat.participants.find((p) => p.toString() !== senderId.toString());
+    const recipientIdStr = recipientId ? recipientId.toString() : '';
+
+    // Respect the destination's "Who can send me messages" audience first.
+    if (!isGroup && recipientId) {
+      const recipient = await User.findById(recipientId).select('privacy isBot');
+      if (recipient && recipient.isBot !== true) {
+        const allowed = privacyService.canMessage(recipient.privacy, senderId, {
+          isContact: true,
+        });
+        if (!allowed) {
+          return res.status(403).json({
+            success: false,
+            code: 'MESSAGES_BLOCKED',
+            error: 'This person does not accept messages from you.',
+          });
+        }
+      }
+    }
+
+    const originalSender = source.senderId
+      ? await User.findById(source.senderId)
+          .select('username displayName privacy')
+          .lean()
+      : null;
+    const showAttribution = await canShowForwardAttribution(
+      originalSender,
+      chat,
+      senderId
+    );
+
+    const forwarder = await User.findById(senderId)
+      .select('displayName username')
+      .lean();
+
+    const cleanClientMsgId =
+      typeof clientMessageId === 'string' && clientMessageId.trim()
+        ? clientMessageId.trim().slice(0, 100)
+        : null;
+
+    let messageType = source.messageType === 'system' ? 'text' : source.messageType;
+
+    const message = await Message.create({
+      chatId,
+      senderId,
+      senderName: forwarder?.displayName || forwarder?.username || '',
+      text: source.text || '',
+      imageUrl: source.imageUrl || null,
+      fileUrl: source.fileUrl || null,
+      videoUrl: source.videoUrl || null,
+      thumbnailUrl: source.thumbnailUrl || null,
+      fileName: source.fileName || null,
+      fileSize: source.fileSize || null,
+      fileMimeType: source.fileMimeType || null,
+      imageMediaId: source.imageMediaId || null,
+      fileMediaId: source.fileMediaId || null,
+      videoMediaId: source.videoMediaId || null,
+      messageType,
+      voiceDuration: source.voiceDuration || 0,
+      videoDuration: source.videoDuration || 0,
+      forwardedFrom: source.senderId || null,
+      forwardedFromName: showAttribution
+        ? originalSender?.displayName || originalSender?.username || ''
+        : '',
+      clientMessageId: cleanClientMsgId,
+      isRead: false,
+      timestamp: new Date(),
+    });
+
+    let preview = message.text || '';
+    if (messageType === 'voice') {
+      preview = '🎤 Voice message';
+    } else if (messageType === 'gif') {
+      preview = message.text ? '🎞 ' + message.text : '🎞 GIF';
+    } else if (message.imageUrl) {
+      preview = message.text ? '📷 ' + message.text : '📷 Photo';
+    } else if (message.fileUrl) {
+      preview = message.text
+        ? '📎 ' + message.text
+        : '📎 ' + (message.fileName || 'Document');
+    }
+
+    const chatUpdate = {
+      $set: {
+        lastMessage: message._id,
+        lastMessageAt: message.timestamp,
+        lastMessagePreview:
+          preview.length > 80 ? preview.substring(0, 80) + '...' : preview,
+        lastMessageSender: senderId,
+        typingBy: null,
+        typingUntil: null,
+      },
+    };
+    if (isGroup) {
+      const inc = {};
+      for (const p of chat.participants) {
+        const pid = p.toString();
+        if (pid !== senderId.toString()) inc[`unreadCounts.${pid}`] = 1;
+      }
+      if (Object.keys(inc).length) chatUpdate.$inc = inc;
+    } else if (recipientIdStr) {
+      chatUpdate.$inc = { [`unreadCounts.${recipientIdStr}`]: 1 };
+    }
+
+    await PrivateChat.updateOne({ _id: chat._id }, chatUpdate);
+    sseService.broadcastNewMessage(message, chat.participants);
+    const fanoutTask = fanoutService.fanoutNewMessage(message, chat.participants);
+    if (fanoutTask && typeof req.waitUntil === 'function') req.waitUntil(fanoutTask);
+
+    const saved = await Message.findById(message._id).lean();
+    res.status(201).json({ success: true, message: saved });
+  } catch (error) {
+    console.error('[ChatController.forwardMessage] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/** Serialize a call log for one viewer (adds the other person's details). */
+function serializeCall(call, viewerId, userMap) {
+  const viewer = viewerId.toString();
+  const callerId = call.callerId.toString();
+  const calleeId = call.calleeId.toString();
+  const outgoing = callerId === viewer;
+  const otherId = outgoing ? calleeId : callerId;
+  const other = userMap && userMap.get(otherId);
+  return {
+    id: call._id,
+    direction: outgoing ? 'outgoing' : 'incoming',
+    type: call.type,
+    status: call.status,
+    callerId,
+    calleeId,
+    otherUserId: otherId,
+    otherName: other ? other.displayName || other.username || 'Safe User' : '',
+    otherUsername: other ? other.username || '' : '',
+    otherAvatarUrl: other ? other.avatarUrl || '' : '',
+    otherProfileColor: other ? other.profileColor || '' : '',
+    otherEmojiStatus: other ? other.emojiStatus || '' : '',
+    startedAt: call.startedAt,
+    endedAt: call.endedAt,
+    durationSeconds: call.durationSeconds || 0,
+    createdAt: call.createdAt,
+  };
+}
+
+async function buildUserMap(userIds) {
+  const map = new Map();
+  const ids = Array.from(new Set(userIds.map((x) => x.toString()).filter(Boolean)));
+  if (ids.length === 0) return map;
+  const users = await User.find({ _id: { $in: ids } })
+    .select('username displayName avatarUrl profileColor emojiStatus')
+    .lean();
+  for (const u of users) map.set(u._id.toString(), u);
+  return map;
+}
+
+/**
+ * POST /api/chat/calls  Body: { calleeId, type }
+ * Honours the callee's "Who can call me" audience and records the attempt.
+ */
+exports.createCall = async (req, res) => {
+  try {
+    const callerId = req.user.userId;
+    const { calleeId, type = 'voice' } = req.body || {};
+    if (!calleeId || !mongoose.Types.ObjectId.isValid(calleeId)) {
+      return res.status(400).json({ error: 'A valid calleeId is required' });
+    }
+    if (String(calleeId) === String(callerId)) {
+      return res.status(400).json({ error: 'You cannot call yourself' });
+    }
+
+    const callee = await User.findById(calleeId).select('username isBot privacy');
+    if (!callee) return res.status(404).json({ error: 'User not found' });
+
+    // Privacy: "Who can call me" — participants always count as contacts, so
+    // only an explicit Nobody (without an always-share exception) blocks.
+    if (callee.isBot !== true) {
+      const contactIds = await privacyService.contactIdsFor(callerId, [calleeId]);
+      const allowed = privacyService.canView(callee.privacy, 'calls', callerId, {
+        isContact: contactIds.has(String(calleeId)),
+      });
+      if (!allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'CALLS_BLOCKED',
+          error: 'This person does not accept calls from you.',
+        });
+      }
+    }
+
+    const callType = type === 'video' ? 'video' : 'voice';
+    const call = await CallLog.create({
+      callerId,
+      calleeId,
+      type: callType,
+      status: 'ringing',
+    });
+
+    // Best-effort in-memory ring to the callee's live connections.
+    try {
+      const caller = await User.findById(callerId)
+        .select('username displayName avatarUrl profileColor emojiStatus')
+        .lean();
+      const userMap = new Map();
+      if (caller) userMap.set(callerId.toString(), caller);
+      const clientSet = sseService.clients && sseService.clients.get(String(calleeId));
+      if (clientSet) {
+        const payload = serializeCall(call, calleeId, userMap);
+        for (const client of clientSet) {
+          sseService.sendEventToClient(client.res, 'call_incoming', payload);
+        }
+      }
+    } catch (_) {}
+
+    const userMap = await buildUserMap([callerId]);
+    res.status(201).json({ success: true, call: serializeCall(call, callerId, userMap) });
+  } catch (error) {
+    console.error('[ChatController.createCall] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * PATCH /api/chat/calls/:callId  Body: { status, durationSeconds? }
+ * The callee accepts/declines; either side can end.
+ */
+exports.updateCallStatus = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { callId } = req.params;
+    const { status, durationSeconds } = req.body || {};
+    if (!mongoose.Types.ObjectId.isValid(callId)) {
+      return res.status(400).json({ error: 'A valid callId is required' });
+    }
+    const call = await CallLog.findById(callId);
+    if (!call) return res.status(404).json({ error: 'Call not found' });
+
+    const isCaller = String(call.callerId) === String(userId);
+    const isCallee = String(call.calleeId) === String(userId);
+    if (!isCaller && !isCallee) {
+      return res.status(403).json({ error: 'Access denied to this call' });
+    }
+
+    const allowed = ['accepted', 'declined', 'missed', 'ended'];
+    if (status && allowed.includes(status)) {
+      if ((status === 'accepted' || status === 'declined') && !isCallee) {
+        return res.status(403).json({ error: 'Only the receiver can answer a call' });
+      }
+      call.status = status;
+      if (status === 'accepted') call.startedAt = new Date();
+      if (status === 'declined' || status === 'missed' || status === 'ended') {
+        call.endedAt = new Date();
+      }
+    }
+    if (durationSeconds !== undefined && Number.isFinite(Number(durationSeconds))) {
+      call.durationSeconds = Math.max(0, Math.floor(Number(durationSeconds)));
+    }
+    await call.save();
+
+    const userMap = await buildUserMap([call.callerId, call.calleeId]);
+    res.status(200).json({ success: true, call: serializeCall(call, userId, userMap) });
+  } catch (error) {
+    console.error('[ChatController.updateCallStatus] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/** GET /api/chat/calls — the caller/callee's recent call history. */
+exports.listCalls = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const calls = await CallLog.find({
+      $or: [{ callerId: userId }, { calleeId: userId }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+
+    const otherIds = calls.map((c) =>
+      String(c.callerId) === String(userId) ? c.calleeId : c.callerId
+    );
+    const userMap = await buildUserMap(otherIds);
+    res.status(200).json({
+      success: true,
+      count: calls.length,
+      calls: calls.map((c) => serializeCall(c, userId, userMap)),
+    });
+  } catch (error) {
+    console.error('[ChatController.listCalls] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * POST /api/chat/gifts  Body: { recipientId, emoji, title }
+ * Sends a small profile gift to another account. Honours the recipient's
+ * "Who can send me messages" audience (gifts ride the message channel) and
+ * records the gift on the receiver so it shows on their profile when the
+ * "Gifts" audience allows it.
+ */
+exports.sendGift = async (req, res) => {
+  try {
+    const senderId = req.user.userId;
+    const { recipientId, emoji = '🎁', title = '' } = req.body || {};
+    if (!recipientId || !mongoose.Types.ObjectId.isValid(recipientId)) {
+      return res.status(400).json({ error: 'A valid recipientId is required' });
+    }
+    if (String(recipientId) === String(senderId)) {
+      return res.status(400).json({ error: 'You cannot send yourself a gift' });
+    }
+
+    const recipient = await User.findById(recipientId).select('username isBot privacy');
+    if (!recipient) return res.status(404).json({ error: 'User not found' });
+
+    if (recipient.isBot !== true) {
+      const allowed = privacyService.canMessage(recipient.privacy, senderId, {
+        isContact: true,
+      });
+      if (!allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'MESSAGES_BLOCKED',
+          error: 'This person does not accept gifts from you.',
+        });
+      }
+    }
+
+    const sender = await User.findById(senderId)
+      .select('username displayName')
+      .lean();
+
+    const gift = {
+      from: senderId,
+      fromName: sender?.displayName || sender?.username || '',
+      emoji: emoji.toString().slice(0, 8) || '🎁',
+      title: title.toString().trim().slice(0, 120),
+      createdAt: new Date(),
+    };
+
+    await User.updateOne(
+      { _id: recipientId },
+      { $push: { gifts: { $each: [gift], $slice: -50 } } }
+    );
+
+    res.status(201).json({ success: true, gift });
+  } catch (error) {
+    console.error('[ChatController.sendGift] Error:', error);
     res.status(500).json({ error: error.message });
   }
 };

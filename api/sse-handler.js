@@ -317,16 +317,19 @@ async function handleChatStream(request, ctx = null) {
         const lastSeenIso = event.lastSeen
           ? new Date(event.lastSeen).toISOString()
           : '';
+        const hidden =
+          Array.isArray(event.hiddenFor) &&
+          event.hiddenFor.some((x) => x && x.toString() === userId);
         lastPresenceSignature.set(
           contactId,
-          `${event.isOnline ? 1 : 0}:${lastSeenIso}`
+          hidden ? '0:' : `${event.isOnline ? 1 : 0}:${lastSeenIso}`
         );
         send('presence', {
           userId: contactId,
-          isOnline: !!event.isOnline,
-          lastSeen: event.lastSeen || null,
-          onlineUntil: event.onlineUntil || null,
-          onlineTtlMs: event.onlineTtlMs || 0,
+          isOnline: hidden ? false : !!event.isOnline,
+          lastSeen: hidden ? null : event.lastSeen || null,
+          onlineUntil: hidden ? null : event.onlineUntil || null,
+          onlineTtlMs: hidden ? 0 : event.onlineTtlMs || 0,
           timestamp: event.timestamp || new Date().toISOString(),
         });
       };

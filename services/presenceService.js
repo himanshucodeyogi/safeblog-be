@@ -1,5 +1,6 @@
 const { PrivateChat, User } = require('../models');
 const sseService = require('./sseService');
+const privacyService = require('./privacyService');
 
 // Lease duration for an active session (client heartbeats every 15s, SSE pings
 // refresh every 20s). Explicit offline / SSE disconnect flips status immediately
@@ -99,6 +100,17 @@ async function getContactParticipantIds(userId) {
   }
 }
 
+/**
+ * Contacts who may NOT see `userId`'s last-seen time, so the real-time
+ * presence broadcast can hide it from exactly those people.
+ */
+function hiddenPresenceRecipients(privacy, contactIds) {
+  if (!Array.isArray(contactIds) || contactIds.length === 0) return [];
+  return contactIds.filter(
+    (cid) => !privacyService.canView(privacy, 'lastSeen', cid, { isContact: true })
+  );
+}
+
 async function clearUserTypingIndicators(userId) {
   if (!PrivateChat || typeof PrivateChat.find !== 'function') return;
   try {
@@ -149,7 +161,7 @@ async function markUserOnline(
     const selected =
       typeof q.select === 'function'
         ? q.select(
-            'isOnline lastActiveDate onlineUntil presenceUpdatedAt lastPresenceClientId lastPresenceClientTs activeSseConnections ghostMode'
+            'isOnline lastActiveDate onlineUntil presenceUpdatedAt lastPresenceClientId lastPresenceClientTs activeSseConnections ghostMode privacy'
           )
         : q;
     existing = await runQuery(selected);
@@ -225,14 +237,16 @@ async function markUserOnline(
   if (!wasOnline && !ghost) {
     const contactIds = await getContactParticipantIds(userId);
     if (contactIds.length > 0) {
-      sseService.broadcastPresence(
-        buildPresencePayload(
-          userId,
-          { isOnline: true, lastSeen: now, onlineUntil },
-          nowMs
-        ),
+      const payload = buildPresencePayload(
+        userId,
+        { isOnline: true, lastSeen: now, onlineUntil },
+        nowMs
+      );
+      payload.hiddenFor = hiddenPresenceRecipients(
+        existing && existing.privacy,
         contactIds
       );
+      sseService.broadcastPresence(payload, contactIds);
     }
   }
 
@@ -285,7 +299,7 @@ async function markUserOffline(
     const selected =
       typeof q.select === 'function'
         ? q.select(
-            'isOnline lastActiveDate onlineUntil presenceUpdatedAt lastPresenceClientId lastPresenceClientTs activeSseConnections'
+            'isOnline lastActiveDate onlineUntil presenceUpdatedAt lastPresenceClientId lastPresenceClientTs activeSseConnections privacy'
           )
         : q;
     existing = await runQuery(selected);
@@ -368,14 +382,16 @@ async function markUserOffline(
   if (wasOnline) {
     const contactIds = await getContactParticipantIds(userId);
     if (contactIds.length > 0) {
-      sseService.broadcastPresence(
-        buildPresencePayload(
-          userId,
-          { isOnline: false, lastSeen: now, onlineUntil: null },
-          nowMs
-        ),
+      const payload = buildPresencePayload(
+        userId,
+        { isOnline: false, lastSeen: now, onlineUntil: null },
+        nowMs
+      );
+      payload.hiddenFor = hiddenPresenceRecipients(
+        existing && existing.privacy,
         contactIds
       );
+      sseService.broadcastPresence(payload, contactIds);
     }
   }
 
@@ -441,14 +457,16 @@ async function handleSseDisconnect(
 
   const contactIds = await getContactParticipantIds(userId);
   if (contactIds.length > 0) {
-    sseService.broadcastPresence(
-      buildPresencePayload(
-        userId,
-        { isOnline: false, lastSeen: now, onlineUntil: null },
-        nowMs
-      ),
+    const payload = buildPresencePayload(
+      userId,
+      { isOnline: false, lastSeen: now, onlineUntil: null },
+      nowMs
+    );
+    payload.hiddenFor = hiddenPresenceRecipients(
+      updated && updated.privacy,
       contactIds
     );
+    sseService.broadcastPresence(payload, contactIds);
   }
 }
 

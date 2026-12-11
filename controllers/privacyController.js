@@ -11,6 +11,7 @@ const { User } = require('../models');
 const deviceSessionService = require('../services/deviceSessionService');
 const presenceService = require('../services/presenceService');
 const panicWipeService = require('../services/panicWipeService');
+const privacyService = require('../services/privacyService');
 
 function serializeSession(row, currentDeviceId) {
   return {
@@ -29,7 +30,7 @@ function serializeSession(row, currentDeviceId) {
 exports.getPrivacy = async (req, res) => {
   try {
     const user = await User.findById(req.user.userId).select(
-      'ghostMode autoReplyEnabled autoReplyMessage panicWipeEnabled panicWipeDelayHours pendingWipeAt'
+      'ghostMode autoReplyEnabled autoReplyMessage panicWipeEnabled panicWipeDelayHours pendingWipeAt privacy'
     );
     if (!user) return res.status(404).json({ error: 'User not found' });
     res.status(200).json({
@@ -40,6 +41,7 @@ exports.getPrivacy = async (req, res) => {
         panicWipeEnabled: !!user.panicWipeEnabled,
         panicWipeDelayHours: user.panicWipeDelayHours || 24,
         pendingWipeAt: user.pendingWipeAt || null,
+        audiences: privacyService.normalizePrivacy(user.privacy),
       },
     });
   } catch (error) {
@@ -48,35 +50,86 @@ exports.getPrivacy = async (req, res) => {
   }
 };
 
-/** PATCH /api/chat/privacy { ghostMode?: boolean } */
+/** Merge an incoming privacy payload onto the stored document. */
+function applyPrivacyPayload(currentPrivacy, body) {
+  const merged = privacyService.normalizePrivacy(currentPrivacy);
+  const incoming = body && typeof body === 'object' ? body : {};
+
+  // Unified shape: { lastSeen: { audience, alwaysShare, neverShare }, … }
+  if (incoming.privacy && typeof incoming.privacy === 'object') {
+    for (const key of privacyService.PRIVACY_KEYS) {
+      const entry = incoming.privacy[key];
+      if (!entry || typeof entry !== 'object') continue;
+      merged[key] = privacyService.normalizeEntry({
+        audience: entry.audience ?? merged[key].audience,
+        alwaysShare: entry.alwaysShare ?? merged[key].alwaysShare,
+        neverShare: entry.neverShare ?? merged[key].neverShare,
+      });
+    }
+  }
+
+  // Convenience shape: audiences = { lastSeen: 'everybody' }
+  if (incoming.audiences && typeof incoming.audiences === 'object') {
+    for (const key of privacyService.PRIVACY_KEYS) {
+      if (incoming.audiences[key] === undefined) continue;
+      merged[key] = privacyService.normalizeEntry({
+        ...merged[key],
+        audience: incoming.audiences[key],
+      });
+    }
+  }
+
+  // Convenience shape: exceptions = { lastSeen: { alwaysShare, neverShare } }
+  if (incoming.exceptions && typeof incoming.exceptions === 'object') {
+    for (const key of privacyService.PRIVACY_KEYS) {
+      const entry = incoming.exceptions[key];
+      if (!entry || typeof entry !== 'object') continue;
+      merged[key] = privacyService.normalizeEntry({
+        audience: merged[key].audience,
+        alwaysShare: entry.alwaysShare ?? merged[key].alwaysShare,
+        neverShare: entry.neverShare ?? merged[key].neverShare,
+      });
+    }
+  }
+
+  return merged;
+}
+
+/** PATCH /api/chat/privacy { ghostMode?, panicWipe*, privacy? } */
 exports.updatePrivacy = async (req, res) => {
   try {
     const { ghostMode, panicWipeEnabled, panicWipeDelayHours } = req.body || {};
-    const update = {};
-    if (ghostMode !== undefined) update.ghostMode = !!ghostMode;
+
+    const user = await User.findById(req.user.userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    if (ghostMode !== undefined) user.ghostMode = !!ghostMode;
     if (panicWipeEnabled !== undefined) {
-      update.panicWipeEnabled = !!panicWipeEnabled;
+      user.panicWipeEnabled = !!panicWipeEnabled;
       // Turning the safety net off cancels any wipe already queued by a wrong
       // PIN, since the owner is telling us to stop scheduling wipes.
-      if (!update.panicWipeEnabled) update.pendingWipeAt = null;
+      if (!user.panicWipeEnabled) user.pendingWipeAt = null;
     }
     if (panicWipeDelayHours !== undefined) {
       const hours = Number(panicWipeDelayHours);
       if (Number.isFinite(hours)) {
-        update.panicWipeDelayHours = Math.min(Math.max(hours, 1), 720);
+        user.panicWipeDelayHours = Math.min(Math.max(hours, 1), 720);
       }
     }
 
-    const user = await User.findByIdAndUpdate(
-      req.user.userId,
-      { $set: update },
-      { new: true }
-    ).select('ghostMode panicWipeEnabled panicWipeDelayHours pendingWipeAt');
+    const hasPrivacyPatch =
+      req.body &&
+      (req.body.privacy || req.body.audiences || req.body.exceptions);
+    if (hasPrivacyPatch) {
+      const merged = applyPrivacyPayload(user.privacy, req.body);
+      user.set('privacy', merged);
+      user.markModified('privacy');
+    }
 
-    if (!user) return res.status(404).json({ error: 'User not found' });
+    await user.save();
 
     // Turning ghost mode on hides you immediately instead of after the lease.
-    if (update.ghostMode === true) {
+    if (ghostMode === true) {
       presenceService.markUserOffline(req.user.userId).catch(() => {});
     }
 
@@ -87,6 +140,7 @@ exports.updatePrivacy = async (req, res) => {
         panicWipeEnabled: !!user.panicWipeEnabled,
         panicWipeDelayHours: user.panicWipeDelayHours || 24,
         pendingWipeAt: user.pendingWipeAt || null,
+        audiences: privacyService.normalizePrivacy(user.privacy),
       },
     });
   } catch (error) {

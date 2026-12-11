@@ -10,6 +10,8 @@
 "seed:blogs":  "node config/seedDummyBlogs.js",
                     "test":  "node test/backend_test.js",
                     "test:profile":  "node test/profile_customization_test.js",
+                    "test:privacy":  "node test/privacy_enforcement_test.js",
+                    "test:privacy:features":  "node test/privacy_features_test.js",
                     "cf:dev":  "wrangler dev",
                     "cf:deploy":  "wrangler deploy",
                     "cf:tail":  "wrangler tail",

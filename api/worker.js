@@ -61,7 +61,11 @@ export { SafeBlogDO };
 //       groups (public + invite-code private) with moderation.
 // v21 = privacy features: ghost mode, device sessions + new-login alerts,
 //       scheduled panic wipe on wrong PINs, and the self-destruct enforcer.
-const DO_INSTANCE_NAME = 'safeblog-app-v21';
+// v22 = enforced privacy for backed features: phone number / birthday / saved
+//       music / gifts profile fields, message forwarding (forwardedMessages
+//       audience), voice/video call signalling + history (calls audience,
+//       CallLog model) and profile gifts (messaging audience).
+const DO_INSTANCE_NAME = 'safeblog-app-v22';
 
 export default {
   async fetch(request, env) {

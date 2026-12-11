@@ -125,5 +125,14 @@ router.delete('/messages/:messageId', chatController.deleteMessage);
 router.put('/messages/:messageId', chatController.editMessage);
 router.patch('/messages/read', chatController.markAsRead);
 router.post('/messages/:messageId/react', chatController.addReaction);
+router.post('/messages/:messageId/forward', chatController.forwardMessage);
+
+// Voice / video calls (signalling + history; honours the "Calls" audience)
+router.get('/calls', chatController.listCalls);
+router.post('/calls', chatController.createCall);
+router.patch('/calls/:callId', chatController.updateCallStatus);
+
+// Profile gifts (honour the recipient's messaging audience)
+router.post('/gifts', chatController.sendGift);
 
 module.exports = router;

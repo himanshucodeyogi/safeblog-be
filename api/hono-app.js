@@ -276,6 +276,15 @@ chat.delete('/messages/:messageId', handler(chatController.deleteMessage));
   chat.put('/messages/:messageId', handler(chatController.editMessage));
 chat.patch('/messages/read', handler(chatController.markAsRead));
 chat.post('/messages/:messageId/react', handler(chatController.addReaction));
+chat.post('/messages/:messageId/forward', handler(chatController.forwardMessage));
+
+// Voice / video calls (signalling + history; honours the "Calls" audience)
+chat.get('/calls', handler(chatController.listCalls));
+chat.post('/calls', handler(chatController.createCall));
+chat.patch('/calls/:callId', handler(chatController.updateCallStatus));
+
+// Profile gifts (honour the recipient's messaging audience)
+chat.post('/gifts', handler(chatController.sendGift));
 
 // Thor Bot — per-account assistant profile & settings
 chat.get('/bot', handler(botController.getBot));

@@ -1,6 +1,42 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
+// Telegram-style "who can see this" audiences, enforced server-side so other
+// people's apps really cannot read what the owner hid. `alwaysShare` /
+// `neverShare` are user ids that override the audience.
+const AUDIENCE_VALUES = ['everybody', 'contacts', 'nobody'];
+
+const audienceSchema = new mongoose.Schema(
+  {
+    audience: {
+      type: String,
+      enum: AUDIENCE_VALUES,
+      default: 'everybody',
+    },
+    alwaysShare: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    neverShare: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  },
+  { _id: false }
+);
+
+const privacySchema = new mongoose.Schema(
+  {
+    phoneNumber: { type: audienceSchema, default: () => ({}) },
+    lastSeen: { type: audienceSchema, default: () => ({}) },
+    profilePhoto: { type: audienceSchema, default: () => ({}) },
+    forwardedMessages: { type: audienceSchema, default: () => ({}) },
+    calls: { type: audienceSchema, default: () => ({}) },
+    voiceMessages: { type: audienceSchema, default: () => ({}) },
+    messages: { type: audienceSchema, default: () => ({}) },
+    birthday: { type: audienceSchema, default: () => ({}) },
+    gifts: { type: audienceSchema, default: () => ({}) },
+    bio: { type: audienceSchema, default: () => ({}) },
+    savedMusic: { type: audienceSchema, default: () => ({}) },
+    invites: { type: audienceSchema, default: () => ({}) },
+  },
+  { _id: false }
+);
+
 const UserSchema = new mongoose.Schema(
   {
     googleId: {
@@ -246,6 +282,57 @@ const UserSchema = new mongoose.Schema(
     autoReplyLastAt: {
       type: Date,
       default: null,
+    },
+    // ------------------------------------------------------------------
+    // Extra profile fields. Each has a matching privacy audience below so
+    // other people only see it when the owner allows it.
+    // ------------------------------------------------------------------
+    // Free-form phone number (not used for login) shown on the profile.
+    phoneNumber: {
+      type: String,
+      trim: true,
+      default: '',
+      maxlength: [24, 'Phone number is too long'],
+    },
+    // Birthday as 'YYYY-MM-DD' or 'MM-DD' (year optional).
+    birthday: {
+      type: String,
+      trim: true,
+      default: '',
+      maxlength: [10, 'Birthday must be a valid date'],
+    },
+    // Music the owner saved and chose to show on their profile.
+    savedMusic: {
+      type: [
+        {
+          _id: false,
+          title: { type: String, trim: true, default: '', maxlength: 120 },
+          artist: { type: String, trim: true, default: '', maxlength: 120 },
+          url: { type: String, trim: true, default: '' },
+        },
+      ],
+      default: [],
+    },
+    // Gifts received (and shown on the profile when the gifts audience allows).
+    gifts: {
+      type: [
+        {
+          from: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+          fromName: { type: String, trim: true, default: '', maxlength: 100 },
+          emoji: { type: String, trim: true, default: '', maxlength: 8 },
+          title: { type: String, trim: true, default: '', maxlength: 120 },
+          createdAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
+    // ------------------------------------------------------------------
+    // Privacy audiences (last seen, profile photo, messages, …). Synced from
+    // the app and enforced on profile / presence / message APIs.
+    // ------------------------------------------------------------------
+    privacy: {
+      type: privacySchema,
+      default: () => ({}),
     },
   },
   {
