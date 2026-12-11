@@ -7,6 +7,11 @@ const { authenticateToken, optionalAuth } = require('../middleware/auth');
 router.get('/today', optionalAuth, blogController.getTodayData);
 router.get('/explore', optionalAuth, blogController.getExploreFeed);
 router.get('/profile', optionalAuth, blogController.getUserProfile);
+router.get(
+  '/profile/connections',
+  optionalAuth,
+  blogController.getConnections
+);
 router.get('/calendar/review', authenticateToken, blogController.getCalendarData);
 
 // Notifications must come before /:id so "notifications" is not treated as an id.

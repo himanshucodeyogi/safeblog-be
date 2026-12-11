@@ -200,6 +200,7 @@ const blogs = new Hono();
 blogs.get('/today', middleware(optionalAuth), handler(blogController.getTodayData));
 blogs.get('/explore', middleware(optionalAuth), handler(blogController.getExploreFeed));
 blogs.get('/profile', middleware(optionalAuth), handler(blogController.getUserProfile));
+blogs.get('/profile/connections', middleware(optionalAuth), handler(blogController.getConnections));
 blogs.get('/calendar/review', middleware(authenticateToken), handler(blogController.getCalendarData));
 // Notifications must come before /:id so "notifications" is not treated as an id.
 blogs.get('/notifications', middleware(authenticateToken), handler(blogController.getNotifications));

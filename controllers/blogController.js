@@ -1583,6 +1583,104 @@ exports.getUserProfile = async (req, res) => {
 };
 
 /**
+ * Followers / Following lists
+ * GET /api/blogs/profile/connections?type=followers|following&userId=<optional>
+ *
+ * Powers the tappable Followers / Following cards on a profile. Returns a
+ * privacy-guarded summary of each connection so hidden photos / bios stay
+ * hidden here too.
+ */
+exports.getConnections = async (req, res) => {
+  try {
+    const type = String(req.query.type || 'followers').toLowerCase();
+    if (type !== 'followers' && type !== 'following') {
+      return res.status(400).json({ error: 'Invalid connection type' });
+    }
+
+    const viewerId = req.user?.userId;
+    const targetUserId = req.query.userId || viewerId;
+    if (!targetUserId) {
+      return res.status(400).json({ error: 'Target user ID is required' });
+    }
+
+    const user = await User.findById(targetUserId).select('followers following');
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const isOwner = Boolean(
+      viewerId && viewerId.toString() === targetUserId.toString()
+    );
+    const ids = (type === 'followers' ? user.followers : user.following) || [];
+
+    if (ids.length === 0) {
+      return res.status(200).json({ success: true, type, isOwner, data: [] });
+    }
+
+    const [people, viewer] = await Promise.all([
+      User.find({ _id: { $in: ids }, isBot: { $ne: true } }).select(
+        'username displayName avatarUrl bio profileColor emojiStatus privacy'
+      ),
+      viewerId ? User.findById(viewerId).select('following') : null,
+    ]);
+
+    const byId = new Map(
+      people.map((person) => [person._id.toString(), person])
+    );
+    const viewerFollowing = new Set(
+      (viewer?.following || []).map((id) => id.toString())
+    );
+
+    // One bulk contact check so "My Contacts" photo/bio audiences are honoured
+    // for the whole list instead of per row.
+    const contactIds =
+      viewerId && !isOwner
+        ? await privacyService.contactIdsFor(viewerId, ids)
+        : new Set();
+
+    const data = [];
+    for (const rawId of ids) {
+      const id = rawId.toString();
+      const person = byId.get(id);
+      if (!person) continue; // connection to a deleted/bot account
+
+      const isSelf = Boolean(viewerId && id === viewerId.toString());
+      const privacyOpts = { isContact: contactIds.has(id), isSelf };
+      const showPhoto = privacyService.canView(
+        person.privacy,
+        'profilePhoto',
+        viewerId,
+        privacyOpts
+      );
+      const showBio = privacyService.canView(
+        person.privacy,
+        'bio',
+        viewerId,
+        privacyOpts
+      );
+
+      data.push({
+        id,
+        username: person.username,
+        displayName: person.displayName || person.username,
+        avatarUrl: showPhoto ? person.avatarUrl || '' : '',
+        profileColor: showPhoto ? person.profileColor || '' : '',
+        emojiStatus: showPhoto ? person.emojiStatus || '' : '',
+        bio: showBio ? person.bio || '' : '',
+        photoHidden: !showPhoto,
+        isFollowing: viewerFollowing.has(id),
+        isSelf,
+      });
+    }
+
+    return res.status(200).json({ success: true, type, isOwner, data });
+  } catch (error) {
+    console.error('[BlogController.getConnections] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+/**
  * Public profile page (GET /u/:username)
  *
  * Renders the shareable profile link as real HTML so copies of the link open

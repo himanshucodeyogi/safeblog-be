@@ -65,7 +65,9 @@ export { SafeBlogDO };
 //       music / gifts profile fields, message forwarding (forwardedMessages
 //       audience), voice/video call signalling + history (calls audience,
 //       CallLog model) and profile gifts (messaging audience).
-const DO_INSTANCE_NAME = 'safeblog-app-v22';
+// v23 = tappable profile connections: GET /api/blogs/profile/connections
+//       returns a privacy-guarded Followers / Following list for a profile.
+const DO_INSTANCE_NAME = 'safeblog-app-v23';
 
 export default {
   async fetch(request, env) {
