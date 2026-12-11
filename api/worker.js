@@ -67,7 +67,10 @@ export { SafeBlogDO };
 //       CallLog model) and profile gifts (messaging audience).
 // v23 = tappable profile connections: GET /api/blogs/profile/connections
 //       returns a privacy-guarded Followers / Following list for a profile.
-const DO_INSTANCE_NAME = 'safeblog-app-v23';
+// v24 = fewer DB round trips on the chat hot paths: overlapped lookups in
+//       getMessages / sendMessage and a cached Thor Bot ensure in the chat
+//       list + delta sync.
+const DO_INSTANCE_NAME = 'safeblog-app-v24';
 
 export default {
   async fetch(request, env) {

@@ -303,7 +303,7 @@ exports.getConversations = async (req, res) => {
 
     // Ensure this account has its Thor Bot + bot chat (idempotent, best-effort).
     try {
-      await botService.getOrCreateBotForUser(userId);
+      await botService.ensureBotForUserCached(userId);
     } catch (botErr) {
       console.error('[ChatController.getConversations] Bot ensure failed:', botErr.message);
     }
@@ -385,7 +385,7 @@ exports.syncDelta = async (req, res) => {
 
     // Ensure this account has its Thor Bot + bot chat (idempotent, best-effort).
     try {
-      await botService.getOrCreateBotForUser(userId);
+      await botService.ensureBotForUserCached(userId);
     } catch (botErr) {
       console.error('[ChatController.syncDelta] Bot ensure failed:', botErr.message);
     }
@@ -737,7 +737,22 @@ exports.getMessages = async (req, res) => {
     const userId = req.user.userId;
     const { limit = 50, before, since, markRead = 'true' } = req.query;
 
-    const chat = await PrivateChat.findById(chatId);
+    // The expired-message lookup only needs chatId, so it runs in the same
+    // round trip as the chat load. Its result is ignored (read-only, nothing is
+    // deleted) unless the caller turns out to be a participant.
+    const expiredLookup = Promise.resolve(
+      Message.find({
+        chatId,
+        expiresAt: { $ne: null, $lt: new Date() },
+      })
+        .select('imageMediaId fileMediaId')
+        .lean()
+    );
+    expiredLookup.catch(() => {});
+    const [chat, expiredRows] = await Promise.all([
+      PrivateChat.findById(chatId),
+      expiredLookup,
+    ]);
     if (!chat) {
       return res.status(404).json({ error: 'Conversation not found' });
     }
@@ -751,12 +766,6 @@ exports.getMessages = async (req, res) => {
     }
 
     // Auto-purge any expired self-destructing messages (and their GridFS media)
-    const expiredRows = await Message.find({
-      chatId,
-      expiresAt: { $ne: null, $lt: new Date() },
-    })
-      .select('imageMediaId fileMediaId')
-      .lean();
     if (expiredRows.length > 0) {
       await Message.deleteMany({
         chatId,
@@ -807,7 +816,11 @@ exports.getMessages = async (req, res) => {
       .filter((m) => m.senderId.toString() !== userId.toString() && !m.isRead)
       .map((m) => m._id);
 
-    if (markRead !== 'false' && unreadMessageIds.length > 0) {
+    // The three trailing lookups (read-marking, pinned message, contact
+    // presence) are independent of each other, so they run concurrently
+    // instead of as four serial round trips.
+    const markReadTask = (async () => {
+      if (markRead === 'false' || unreadMessageIds.length === 0) return;
       const readNow = new Date();
       await Message.updateMany(
         { _id: { $in: unreadMessageIds } },
@@ -830,12 +843,16 @@ exports.getMessages = async (req, res) => {
         },
         chat.participants
       );
-    }
+    })();
 
-    let pinnedMsg = null;
-    if (chat.pinnedMessage) {
-      pinnedMsg = await Message.findById(chat.pinnedMessage).populate('replyTo', REPLY_POPULATE_FIELDS);
-    }
+    const pinnedTask = chat.pinnedMessage
+      ? Promise.resolve(
+          Message.findById(chat.pinnedMessage).populate(
+            'replyTo',
+            REPLY_POPULATE_FIELDS
+          )
+        )
+      : Promise.resolve(null);
 
     // Live typing flag (cross-instance fallback for the SSE push): only
     // meaningful while the flag is unexpired and set by the OTHER user.
@@ -847,11 +864,12 @@ exports.getMessages = async (req, res) => {
         ? { userId: chat.typingBy.toString(), until: chat.typingUntil }
         : null;
 
-    let contactPresence = null;
     const otherParticipantId = Array.isArray(chat.participants)
       ? chat.participants.find((p) => p && p.toString() !== userId.toString())
       : null;
-    if (!chat.isGroup && otherParticipantId && User && typeof User.findById === 'function') {
+    const presenceTask = (async () => {
+      let contactPresence = null;
+      if (!chat.isGroup && otherParticipantId && User && typeof User.findById === 'function') {
       try {
         const q = User.findById(otherParticipantId);
         const selected =
@@ -877,7 +895,15 @@ exports.getMessages = async (req, res) => {
           );
         }
       } catch (_) {}
-    }
+      }
+      return contactPresence;
+    })();
+
+    const [, pinnedMsg, contactPresence] = await Promise.all([
+      markReadTask,
+      pinnedTask,
+      presenceTask,
+    ]);
 
     res.status(200).json({
       success: true,
@@ -970,6 +996,27 @@ exports.sendMessage = async (req, res) => {
     );
     const recipientIdStr = recipientId ? recipientId.toString() : '';
 
+    // Idempotency lookup for multi-server failover retries. It only needs
+    // (chatId, senderId, clientMessageId), so it starts now and overlaps the
+    // recipient privacy lookup below instead of waiting behind it.
+    const cleanClientMsgId =
+      typeof clientMessageId === 'string' && clientMessageId.trim().length > 0
+        ? clientMessageId.trim()
+        : null;
+    const dedupeLookup =
+      cleanClientMsgId && typeof Message.findOne === 'function'
+        ? Promise.resolve(
+            Message.findOne({
+              chatId,
+              senderId,
+              clientMessageId: cleanClientMsgId,
+            }).populate('replyTo', REPLY_POPULATE_FIELDS)
+          )
+        : Promise.resolve(null);
+    // Early returns below (403/404/400) must not leave this rejecting unhandled;
+    // the await further down still surfaces a real failure.
+    dedupeLookup.catch(() => {});
+
     // Privacy: respect the recipient's "Who can send me messages / voice
     // messages" audience. Participants of this chat always count as contacts,
     // so only an explicit "Nobody" (without an always-share exception) blocks.
@@ -1045,17 +1092,9 @@ exports.sendMessage = async (req, res) => {
       };
     }
 
-    // Idempotency check for multi-server failover retries
-    const cleanClientMsgId =
-      typeof clientMessageId === 'string' && clientMessageId.trim().length > 0
-        ? clientMessageId.trim()
-        : null;
-    if (cleanClientMsgId && typeof Message.findOne === 'function') {
-      const existing = await Message.findOne({
-        chatId,
-        senderId,
-        clientMessageId: cleanClientMsgId,
-      }).populate('replyTo', REPLY_POPULATE_FIELDS);
+    // Idempotency check result (query started above).
+    {
+      const existing = await dedupeLookup;
       if (existing) {
         return res.status(201).json({
           success: true,
@@ -2045,6 +2084,10 @@ exports.deleteConversation = async (req, res) => {
     if (!chat.participants.some((p) => p.toString() === userId.toString())) {
       return res.status(403).json({ error: 'Not authorized' });
     }
+
+    // The assistant chat is re-provisioned on the next sync; make sure a
+    // cached "already ensured" answer cannot suppress that.
+    if (chat.isBotChat) botService.forgetBotEnsured(userId);
 
     // Delete all messages and conversation
     const mediaRows = await Message.find({ chatId })

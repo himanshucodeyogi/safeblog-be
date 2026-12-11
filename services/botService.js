@@ -158,6 +158,33 @@ async function getOrCreateBotForUser(ownerId) {
   return { bot, chat };
 }
 
+// Chat-list and delta-sync both "ensure" the owner's assistant on every call.
+// The ensure itself is 3+ serial queries (owner, bot user, bot chat) that almost
+// always find everything already in place, so remember a successful ensure for
+// a few minutes per isolate. Anything that removes the bot chat must call
+// forgetBotEnsured() so the next sync recreates it exactly as before.
+const BOT_ENSURE_TTL_MS = 5 * 60 * 1000;
+const BOT_ENSURE_MAX_ENTRIES = 5000;
+const botEnsuredUntil = new Map();
+
+async function ensureBotForUserCached(ownerId) {
+  const key = String(ownerId || '');
+  const until = botEnsuredUntil.get(key);
+  if (until && until > Date.now()) return null;
+  const result = await getOrCreateBotForUser(ownerId);
+  if (result) {
+    if (botEnsuredUntil.size >= BOT_ENSURE_MAX_ENTRIES) {
+      botEnsuredUntil.delete(botEnsuredUntil.keys().next().value);
+    }
+    botEnsuredUntil.set(key, Date.now() + BOT_ENSURE_TTL_MS);
+  }
+  return result;
+}
+
+function forgetBotEnsured(ownerId) {
+  botEnsuredUntil.delete(String(ownerId || ''));
+}
+
 /**
  * Post a one-off notice from the assistant into the owner's bot chat. Used for
  * privacy alerts (new login, self-destruct confirmations, panic-wipe notices).
@@ -227,6 +254,8 @@ async function sendBotNotice(ownerId, text, { preview, fcmTitle } = {}) {
 module.exports = {
   BOT_DEFAULT_NAME,
   getOrCreateBotForUser,
+  ensureBotForUserCached,
+  forgetBotEnsured,
   ensureBotUser,
   sendBotNotice,
 };
