@@ -9,7 +9,7 @@
  */
 const http = require('http');
 const app = require('../api/index');
-const { User, CallLog, CallSignal } = require('../models');
+const { User, CallLog, CallSignal, Message, PrivateChat } = require('../models');
 const callService = require('../services/callService');
 
 async function runTests() {
@@ -259,6 +259,89 @@ async function runTests() {
     assert(r.status === 400, 'bad id must fail');
     console.log('✓ Self / malformed callee rejected\n');
 
+
+    // ------------------------------------------------- call history in chat
+    console.log('[Test 9] Finished calls are written into the chat history…');
+    const chatDoc = await PrivateChat.findOne({
+      participants: { $all: [A.user.id, B.user.id], $size: 2 },
+    });
+    assert(chatDoc, 'a chat should exist between the two callers after calls');
+    // answered voice call, 75 s
+    let hc = await post(A.token, '/api/chat/calls', { calleeId: B.user.id, type: 'voice' });
+    const answeredId = hc.data.call.id;
+    // Placing this call superseded Test 6's leftover ringing call (a legit
+    // missed-call entry), so take the unread baseline only now.
+    const unreadBefore = Number(
+      ((await PrivateChat.findById(chatDoc._id).lean()).unreadCounts || {})[String(B.user.id)] || 0
+    );
+    await patch(B.token, `/api/chat/calls/${answeredId}`, { status: 'accepted' });
+    await patch(A.token, `/api/chat/calls/${answeredId}`, { status: 'ended', durationSeconds: 75 });
+    // hang-up again from the other side must not duplicate the entry
+    await patch(B.token, `/api/chat/calls/${answeredId}`, { status: 'ended' });
+    let msgs = await Message.find({ callId: answeredId }).lean();
+    assert(msgs.length === 1, `answered call should log exactly 1 message, got ${msgs.length}`);
+    assert(msgs[0].messageType === 'call', 'wrong messageType');
+    assert(msgs[0].callStatus === 'ended' && msgs[0].callType === 'voice', 'wrong call fields');
+    assert(msgs[0].callDuration >= 75, 'duration not stored on the message');
+    assert(String(msgs[0].senderId) === String(A.user.id), 'sender must be the caller');
+    assert(String(msgs[0].chatId) === String(chatDoc._id), 'message must land in the pair chat');
+    assert(/Voice call \(1:1\d\)|Voice call \(1:/.test(msgs[0].text), `bad text: ${msgs[0].text}`);
+    let chatNow = await PrivateChat.findById(chatDoc._id).lean();
+    assert(chatNow.lastMessagePreview.startsWith('📞 Voice call'), 'chat preview not updated');
+    assert(
+      Number(chatNow.unreadCounts?.[String(B.user.id)] || 0) === unreadBefore,
+      'answered call must not add an unread'
+    );
+
+    // cancelled before answer = missed for the callee
+    hc = await post(A.token, '/api/chat/calls', { calleeId: B.user.id, type: 'video' });
+    const missedId = hc.data.call.id;
+    await patch(A.token, `/api/chat/calls/${missedId}`, { status: 'ended' });
+    msgs = await Message.find({ callId: missedId }).lean();
+    assert(msgs.length === 1 && msgs[0].callStatus === 'missed', 'missed call not logged');
+    assert(msgs[0].callType === 'video', 'missed video call lost its type');
+    assert(msgs[0].text === 'Missed video call', `bad text: ${msgs[0].text}`);
+    chatNow = await PrivateChat.findById(chatDoc._id).lean();
+    assert(chatNow.lastMessagePreview === '📹 Missed video call', 'preview should show missed call');
+    assert(
+      Number(chatNow.unreadCounts?.[String(B.user.id)] || 0) === unreadBefore + 1,
+      'missed call must add exactly one unread for the callee'
+    );
+
+    // declined
+    hc = await post(A.token, '/api/chat/calls', { calleeId: B.user.id, type: 'voice' });
+    await patch(B.token, `/api/chat/calls/${hc.data.call.id}`, { status: 'declined' });
+    msgs = await Message.find({ callId: hc.data.call.id }).lean();
+    assert(msgs.length === 1 && msgs[0].callStatus === 'declined', 'declined call not logged');
+
+    // not logged while still ringing / accepted
+    hc = await post(A.token, '/api/chat/calls', { calleeId: B.user.id, type: 'voice' });
+    await patch(B.token, `/api/chat/calls/${hc.data.call.id}`, { status: 'accepted' });
+    assert(
+      (await Message.countDocuments({ callId: hc.data.call.id })) === 0,
+      'an ongoing call must not be logged yet'
+    );
+    await patch(A.token, `/api/chat/calls/${hc.data.call.id}`, { status: 'ended' });
+
+    // both people can load it through the normal history endpoint
+    for (const who of [A, B]) {
+      const hist = await get(who.token, `/api/chat/conversations/${chatDoc._id}/messages`);
+      assert(hist.status === 200, `history fetch failed for ${who.user.username}`);
+      const list = hist.data.messages || [];
+      const logged = list.filter((m) => m.messageType === 'call');
+      assert(logged.length >= 3, `expected call entries in history, got ${logged.length}`);
+      assert(logged.every((m) => m.callType && m.callStatus), 'call fields missing from API');
+    }
+
+    // a call message cannot be edited
+    const editTry = await fetchJson(`/api/chat/messages/${msgs[0]._id}`, {
+      method: 'PUT',
+      headers: auth(A.token),
+      body: JSON.stringify({ text: 'hacked' }),
+    });
+    assert(editTry.status === 400, `call messages must not be editable (${editTry.status})`);
+    console.log('✓ Answered / missed / declined calls appear in the chat, once each\n');
+
     console.log('====================================================');
     console.log('   All Call Signalling Tests PASSED!                  ');
     console.log('====================================================');
@@ -270,6 +353,10 @@ async function runTests() {
       await CallLog.deleteMany({
         $or: [{ callerId: { $in: created } }, { calleeId: { $in: created } }],
       });
+      const chats = await PrivateChat.find({ participants: { $in: created } }).select('_id');
+      const chatIds = chats.map((c) => c._id);
+      await Message.deleteMany({ chatId: { $in: chatIds } });
+      await PrivateChat.deleteMany({ _id: { $in: chatIds } });
       await User.deleteMany({ _id: { $in: created } });
     } catch (e) {
       console.error('cleanup failed:', e.message);

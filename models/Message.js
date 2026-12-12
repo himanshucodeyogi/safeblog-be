@@ -106,8 +106,31 @@ const MessageSchema = new mongoose.Schema(
     // Message type: text, image, voice note, file/document, animated gif, video
     messageType: {
       type: String,
-      enum: ['text', 'image', 'voice', 'file', 'system', 'gif', 'video'],
+      enum: ['text', 'image', 'voice', 'file', 'system', 'gif', 'video', 'call'],
       default: 'text',
+    },
+    // Call history entry (messageType === 'call'). senderId is the CALLER, so
+    // each side renders it as outgoing / incoming. `text` holds a neutral
+    // fallback ("Missed voice call") for clients that don't know this type.
+    callId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'CallLog',
+      default: null,
+    },
+    callType: {
+      type: String,
+      enum: ['voice', 'video', ''],
+      default: '',
+    },
+    callStatus: {
+      type: String,
+      enum: ['ended', 'missed', 'declined', ''],
+      default: '',
+    },
+    // Talk time in seconds (0 when the call was never answered).
+    callDuration: {
+      type: Number,
+      default: 0,
     },
     // Edit support: a message may be rewritten by its sender inside a short
     // window (1 minute) after it was sent — see chatController.editMessage.
