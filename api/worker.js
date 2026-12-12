@@ -73,7 +73,11 @@ export { SafeBlogDO };
 // v25 = working voice/video calls: WebRTC signalling relay (CallSignal model,
 //       POST /api/chat/calls/:id/signal, GET /calls/{ice,pending,signals}),
 //       `call_signal` SSE events and incoming-call FCM pushes.
-const DO_INSTANCE_NAME = 'safeblog-app-v25';
+// v26 = fresh instance so the running DO picks up the TURN_* secrets (calls
+//       need a TURN relay on mobile networks).
+// v27 = finished calls are written into the chat as "call" messages
+//       (missed / declined / answered + duration).
+const DO_INSTANCE_NAME = 'safeblog-app-v27';
 
 export default {
   async fetch(request, env) {

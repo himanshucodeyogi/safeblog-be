@@ -1508,7 +1508,11 @@ exports.editMessage = async (req, res) => {
       return res.status(403).json({ error: 'Only the sender can edit a message' });
     }
 
-    if (message.messageType === 'voice' || message.messageType === 'file') {
+    if (
+      message.messageType === 'voice' ||
+      message.messageType === 'file' ||
+      message.messageType === 'call'
+    ) {
       return res.status(400).json({ error: 'This message type cannot be edited' });
     }
 
@@ -2448,7 +2452,10 @@ exports.forwardMessage = async (req, res) => {
         ? clientMessageId.trim().slice(0, 100)
         : null;
 
-    let messageType = source.messageType === 'system' ? 'text' : source.messageType;
+    let messageType =
+      source.messageType === 'system' || source.messageType === 'call'
+        ? 'text'
+        : source.messageType;
 
     const message = await Message.create({
       chatId,
@@ -2564,19 +2571,142 @@ async function buildUserMap(userIds) {
   return map;
 }
 
+function formatCallClock(totalSeconds) {
+  const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}:${String(m % 60).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+/**
+ * Write a finished call into the two people's chat as a "call" message
+ * (Telegram style: "Outgoing voice call 2:31", "Missed video call", ...).
+ * Safe to call more than once for the same call: the unique
+ * (chatId, senderId, clientMessageId) index makes the second insert a no-op.
+ * Never throws - call history must not break call handling.
+ */
+async function recordCallInChat(call, req) {
+  try {
+    const terminal = ['ended', 'missed', 'declined'];
+    if (!call || !terminal.includes(call.status)) return null;
+
+    const callerId = call.callerId;
+    const calleeId = call.calleeId;
+    let chat = await PrivateChat.findOne({
+      participants: { $all: [callerId, calleeId], $size: 2 },
+      isGroup: { $ne: true },
+    }).select('_id participants');
+    if (!chat) {
+      chat = await PrivateChat.create({
+        participants: [callerId, calleeId],
+        unreadCounts: new Map(),
+      });
+    }
+
+    const kind = call.type === 'video' ? 'video call' : 'voice call';
+    const duration = call.status === 'ended' ? Math.max(0, call.durationSeconds || 0) : 0;
+    let text;
+    let preview;
+    if (call.status === 'missed') {
+      text = `Missed ${kind}`;
+    } else if (call.status === 'declined') {
+      text = `Declined ${kind}`;
+    } else {
+      text = duration > 0
+        ? `${kind[0].toUpperCase()}${kind.slice(1)} (${formatCallClock(duration)})`
+        : `${kind[0].toUpperCase()}${kind.slice(1)}`;
+    }
+    preview = `${call.type === 'video' ? '📹' : '📞'} ${text}`;
+
+    const isMissed = call.status === 'missed';
+    let message;
+    try {
+      message = await Message.create({
+        chatId: chat._id,
+        senderId: callerId,
+        text,
+        messageType: 'call',
+        callId: call._id,
+        callType: call.type === 'video' ? 'video' : 'voice',
+        callStatus: call.status,
+        callDuration: duration,
+        clientMessageId: `call:${call._id}`,
+        // Only a missed call is "unread" for the callee.
+        isRead: !isMissed,
+        timestamp: call.endedAt || new Date(),
+      });
+    } catch (err) {
+      if (err && (err.code === 11000 || /duplicate key/i.test(err.message || ''))) {
+        return null; // already recorded
+      }
+      throw err;
+    }
+
+    const chatUpdate = {
+      $set: {
+        lastMessage: message._id,
+        lastMessageAt: message.timestamp,
+        lastMessagePreview: preview,
+        lastMessageSender: callerId,
+      },
+    };
+    if (isMissed) {
+      chatUpdate.$inc = { [`unreadCounts.${String(calleeId)}`]: 1 };
+    }
+    await PrivateChat.updateOne({ _id: chat._id }, chatUpdate);
+
+    sseService.broadcastNewMessage(message, chat.participants);
+    const fanoutTask = fanoutService.fanoutNewMessage(message, chat.participants);
+    if (fanoutTask && req && typeof req.waitUntil === 'function') {
+      req.waitUntil(fanoutTask);
+    }
+    return message;
+  } catch (err) {
+    console.error('[ChatController.recordCallInChat] Error:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Close every still-ringing call matching [filter] as missed and log each one
+ * in its chat. Returns the closed calls.
+ */
+async function closeRingingCalls(filter, req) {
+  const ringing = await CallLog.find({ ...filter, status: 'ringing' });
+  if (ringing.length === 0) return [];
+  const endedAt = new Date();
+  await CallLog.updateMany(
+    { _id: { $in: ringing.map((c) => c._id) }, status: 'ringing' },
+    { $set: { status: 'missed', endedAt } }
+  );
+  const task = Promise.all(
+    ringing.map((c) => {
+      c.status = 'missed';
+      c.endedAt = endedAt;
+      return recordCallInChat(c, req);
+    })
+  );
+  if (req && typeof req.waitUntil === 'function') req.waitUntil(task);
+  else await task;
+  return ringing;
+}
+
 /** Mark calls nobody answered in time as missed (lazy; no cron needed). */
-async function expireStaleCalls(userId) {
+async function expireStaleCalls(userId, req) {
   try {
     const cutoff = new Date(
       Date.now() - callService.RING_TIMEOUT_MS - callService.RING_TIMEOUT_GRACE_MS
     );
-    await CallLog.updateMany(
+    await closeRingingCalls(
       {
-        status: 'ringing',
         createdAt: { $lt: cutoff },
         $or: [{ callerId: userId }, { calleeId: userId }],
       },
-      { $set: { status: 'missed', endedAt: new Date() } }
+      req
     );
   } catch (_) {}
 }
@@ -2633,13 +2763,10 @@ exports.createCall = async (req, res) => {
       });
     }
 
-    await expireStaleCalls(callerId);
+    await expireStaleCalls(callerId, req);
 
     // A caller can only have one outgoing call ringing at a time.
-    await CallLog.updateMany(
-      { callerId, status: 'ringing' },
-      { $set: { status: 'missed', endedAt: new Date() } }
-    );
+    await closeRingingCalls({ callerId }, req);
 
     const callType = type === 'video' ? 'video' : 'voice';
     const call = await CallLog.create({
@@ -2764,6 +2891,13 @@ exports.updateCallStatus = async (req, res) => {
 
     const changed = call.status !== previous;
     if (changed || call.isModified()) await call.save();
+
+    // The call just finished: put it in both people's chat history.
+    if (changed && terminal.includes(call.status)) {
+      const recordTask = recordCallInChat(call, req);
+      if (typeof req.waitUntil === 'function') req.waitUntil(recordTask);
+      else await recordTask;
+    }
 
     if (changed) {
       const otherId = isCaller ? call.calleeId : call.callerId;
@@ -2891,6 +3025,7 @@ exports.getCallSignals = async (req, res) => {
 exports.getPendingCalls = async (req, res) => {
   try {
     const userId = req.user.userId;
+    await expireStaleCalls(userId, req);
     const cutoff = new Date(Date.now() - callService.RING_TIMEOUT_MS - 5000);
     const calls = await CallLog.find({
       calleeId: userId,
@@ -2926,7 +3061,7 @@ exports.getCallIceServers = async (req, res) => {
 exports.listCalls = async (req, res) => {
   try {
     const userId = req.user.userId;
-    await expireStaleCalls(userId);
+    await expireStaleCalls(userId, req);
     const calls = await CallLog.find({
       $or: [{ callerId: userId }, { calleeId: userId }],
     })
