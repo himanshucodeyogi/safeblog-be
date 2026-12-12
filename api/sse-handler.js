@@ -218,7 +218,15 @@ async function handleChatStream(request, ctx = null) {
       // avoids waiting up to 1-2s for the MongoDB poll tick.
       onSameInstanceMessage = (msg, participantIds) => {
         if (!msg || !msg.chatId) return;
-        if (msg.senderId && msg.senderId.toString() === userId) return;
+        // Own messages already come back in the HTTP response - except call
+        // history entries, which the SERVER writes on the caller's behalf.
+        if (
+          msg.senderId &&
+          msg.senderId.toString() === userId &&
+          msg.messageType !== 'call'
+        ) {
+          return;
+        }
         const cid = msg.chatId.toString();
         if (!matchesUserChat(cid, participantIds)) return;
         if (chatIdFilter && chatIdFilter !== cid) return;
@@ -403,7 +411,11 @@ async function handleChatStream(request, ctx = null) {
             //    anything missed by the 0ms in-memory push; deduped by sentIds)
             const newMessages = (await withTimeout(Message.find({
               chatId: { $in: chatIds },
-              senderId: { $ne: userId },
+              // ...plus our own call-history entries (written by the server).
+              $or: [
+                { senderId: { $ne: userId } },
+                { senderId: userId, messageType: 'call' },
+              ],
               createdAt: { $gt: querySince },
             })
               .populate('replyTo', 'text senderId imageUrl messageType fileName fileMimeType voiceDuration')

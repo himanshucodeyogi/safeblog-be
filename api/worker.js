@@ -77,7 +77,8 @@ export { SafeBlogDO };
 //       need a TURN relay on mobile networks).
 // v27 = finished calls are written into the chat as "call" messages
 //       (missed / declined / answered + duration).
-const DO_INSTANCE_NAME = 'safeblog-app-v27';
+// v28 = the caller's own live stream also receives call-history entries.
+const DO_INSTANCE_NAME = 'safeblog-app-v28';
 
 export default {
   async fetch(request, env) {
