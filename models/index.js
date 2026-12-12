@@ -11,6 +11,7 @@ const ScheduledJob = require('./ScheduledJob');
 const MessageTemplate = require('./MessageTemplate');
 const DeviceSession = require('./DeviceSession');
 const CallLog = require('./CallLog');
+const CallSignal = require('./CallSignal');
 
 module.exports = {
   User,
@@ -39,4 +40,6 @@ module.exports = {
   DeviceSessions: DeviceSession,
   CallLog,
   CallLogs: CallLog,
+  CallSignal,
+  CallSignals: CallSignal,
 };

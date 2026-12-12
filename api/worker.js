@@ -70,7 +70,10 @@ export { SafeBlogDO };
 // v24 = fewer DB round trips on the chat hot paths: overlapped lookups in
 //       getMessages / sendMessage and a cached Thor Bot ensure in the chat
 //       list + delta sync.
-const DO_INSTANCE_NAME = 'safeblog-app-v24';
+// v25 = working voice/video calls: WebRTC signalling relay (CallSignal model,
+//       POST /api/chat/calls/:id/signal, GET /calls/{ice,pending,signals}),
+//       `call_signal` SSE events and incoming-call FCM pushes.
+const DO_INSTANCE_NAME = 'safeblog-app-v25';
 
 export default {
   async fetch(request, env) {

@@ -30,7 +30,7 @@ foreach ($line in Get-Content '.env') {
     $secrets[$t.Substring(0, $i)] = $t.Substring($i + 1)
 }
 
-$wanted = @('MONGODB_URI', 'JWT_SECRET', 'GOOGLE_CLIENT_ID', 'BACKEND_NODES', 'FANOUT_SECRET', 'PUBLIC_BLOG_URL')
+$wanted = @('MONGODB_URI', 'JWT_SECRET', 'GOOGLE_CLIENT_ID', 'BACKEND_NODES', 'FANOUT_SECRET', 'PUBLIC_BLOG_URL', 'CF_TURN_KEY_ID', 'CF_TURN_API_TOKEN', 'TURN_URLS', 'TURN_USERNAME', 'TURN_CREDENTIAL')
 foreach ($name in $wanted) {
     if (-not $secrets.ContainsKey($name) -or [string]::IsNullOrWhiteSpace($secrets[$name])) {
         Write-Host "SKIP  $name (not in .env)" -ForegroundColor Yellow
