@@ -21,7 +21,7 @@ const botService = require('./botService');
  * Erase one account's private data. Never throws — returns a summary with all
  * counts zeroed when nothing matched.
  */
-async function wipeAccount(userId, { notice } = {}) {
+async function wipeAccount(userId, { notice, keepAccount = true } = {}) {
   const empty = {
     chats: 0,
     messages: 0,
@@ -42,8 +42,8 @@ async function wipeAccount(userId, { notice } = {}) {
       ? Message.deleteMany({ chatId: { $in: chatIds } })
       : { deletedCount: 0 },
     Status.deleteMany({ user: userId }),
-    ScheduledJob.deleteMany({ user: userId }),
-    MessageTemplate.deleteMany({ user: userId }),
+    ScheduledJob.deleteMany({ userId }),
+    MessageTemplate.deleteMany({ userId }),
     deviceSessionService.revokeOthers(userId, null),
   ]);
 
@@ -53,9 +53,9 @@ async function wipeAccount(userId, { notice } = {}) {
 
   await User.updateOne({ _id: userId }, { $set: { pendingWipeAt: null } });
 
-  // Give the owner a clean assistant chat back.
-  await botService.getOrCreateBotForUser(userId).catch(() => {});
-  if (notice) {
+  // Give the owner a clean assistant chat back (not when the account is going).
+  if (keepAccount) await botService.getOrCreateBotForUser(userId).catch(() => {});
+  if (keepAccount && notice) {
     botService
       .sendBotNotice(userId, notice, { preview: '🔥 Panic wipe complete' })
       .catch(() => {});

@@ -67,6 +67,7 @@ router.post('/ai/command', aiController.command);
 // Privacy & security: ghost mode, device sessions, panic wipe.
 router.get('/privacy', privacyController.getPrivacy);
 router.patch('/privacy', privacyController.updatePrivacy);
+router.put('/two-step', privacyController.setTwoStep);
 router.get('/devices', privacyController.listDevices);
 router.delete('/devices/:id', privacyController.revokeDevice);
 router.post('/devices/revoke-others', privacyController.revokeOthers);

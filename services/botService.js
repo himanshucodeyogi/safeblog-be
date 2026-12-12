@@ -21,9 +21,9 @@ const BOT_PROFILE_COLOR = 'violet';
 
 const WELCOME_TEXT =
   "👋 Hi, I'm Thor Bot — your private assistant.\n\n" +
-  'I can schedule messages, send photos/videos/files, post to your blog ' +
-  'and status, and remind you about anything. Just tell me what to do in ' +
-  'plain language.';
+  'I can send messages later and remind you about things. Tell me in plain ' +
+  'language — for example "remind me tomorrow 9am to call home" — and I will ' +
+  'show you the details to confirm before anything is scheduled.';
 
 /** A short random secret for the bot's (unused) PIN hashes. */
 function randomPinHash() {

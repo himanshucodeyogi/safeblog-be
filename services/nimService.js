@@ -272,10 +272,19 @@ async function caption({ text = '', context = 'social media post' } = {}) {
  * Parse a natural-language command into a structured draft the composer can
  * prefill (best effort — the user always confirms before anything is sent).
  */
-async function parseCommand({ text = '', contacts = [] } = {}) {
+/** The current time written in the user's own offset, e.g. ...T18:00:00+05:30. */
+function localNowIso(tzOffsetMinutes = 0) {
+  const offset = Math.max(-840, Math.min(840, Number(tzOffsetMinutes) || 0));
+  const local = new Date(Date.now() + offset * 60000).toISOString().slice(0, 19);
+  const abs = Math.abs(offset);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${local}${offset < 0 ? '-' : '+'}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
+async function parseCommand({ text = '', contacts = [], tzOffsetMinutes = 0 } = {}) {
   const body = String(text || '').trim();
   if (!body) return null;
-  const now = new Date().toISOString();
+  const now = localNowIso(tzOffsetMinutes);
   const out = await chatCompletion({
     system:
       'You convert a natural-language message request into JSON. Return ONLY ' +
@@ -283,7 +292,8 @@ async function parseCommand({ text = '', contacts = [] } = {}) {
       '{"targetName":string|null, "messageType":"text|image|video|voice|file", ' +
       '"text":string, "sendAt":string|null (ISO-8601, or null for now), ' +
       '"repeat":"none|daily|weekly|monthly"}. ' +
-      `Current time is ${now}. Resolve relative dates like "tomorrow 6pm". ` +
+      `The user's current local time is ${now}. Resolve relative dates like ` +
+      '"tomorrow 6pm" in that time zone and give sendAt with the same offset. ' +
       'If no recipient is named, use null.',
     messages: [
       {

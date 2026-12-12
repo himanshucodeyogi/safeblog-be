@@ -7,6 +7,7 @@ const { authenticateToken, requireMode } = require('../middleware/auth');
 router.post('/register', authController.register);
 router.post('/verify-pin', authController.verifyPin);
 router.post('/google', authController.googleAuth);
+router.post('/recover', authController.requestPinReset);
 router.get('/google-debug', authController.googleDebug);
 
 // Authenticated Endpoints

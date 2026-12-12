@@ -55,6 +55,12 @@ const deviceSessionSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Set once this device has signed in with the Safe PIN (and the two-step
+    // password, if any). A Blog PIN sign-in never sets it.
+    twoStepPassedAt: {
+      type: Date,
+      default: null,
+    },
   },
   { timestamps: true }
 );

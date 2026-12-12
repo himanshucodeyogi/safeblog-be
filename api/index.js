@@ -68,16 +68,11 @@ app.get('/api/blogs/prompts/today', blogController.getLegacyTodayPrompt);
 
 // Latest published Safe Blog mobile build. The app's Help → "Check for
 // Updates" compares `latestVersion` against the installed build.
-const APP_VERSION_INFO = {
-  latestVersion: '2.5.0',
-  minimumVersion: '2.4.0',
-  downloadUrl: '',
-  notes: 'Stealth chat performance, media auto-download preferences and the new privacy guards.',
-};
+const { appVersion } = require('../services/appVersion');
 app.get('/api/app/version', (req, res) => {
   res.set('Cache-Control', 'public, max-age=300');
   res.status(200).json({
-    ...APP_VERSION_INFO,
+    ...appVersion(),
     timestamp: new Date().toISOString(),
   });
 });

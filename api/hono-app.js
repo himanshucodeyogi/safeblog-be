@@ -28,6 +28,7 @@ const groupController = require('../controllers/groupController');
 const aiController = require('../controllers/aiController');
 const privacyController = require('../controllers/privacyController');
 const sseService = require('../services/sseService');
+const { appVersion } = require('../services/appVersion');
 const {
   authenticateToken,
   optionalAuth,
@@ -79,15 +80,8 @@ app.get('/api/health', async (c) => {
 app.get('/api/blogs/prompts/today', handler(blogController.getLegacyTodayPrompt));
 
 // Latest published Safe Blog mobile build (Help → "Check for Updates").
-const appVersionInfo = {
-  latestVersion: '2.5.0',
-  minimumVersion: '2.4.0',
-  downloadUrl: '',
-  notes:
-    'Stealth chat performance, media auto-download preferences and the new privacy guards.',
-};
 app.get('/api/app/version', (c) =>
-  c.json({ ...appVersionInfo, timestamp: new Date().toISOString() })
+  c.json({ ...appVersion(), timestamp: new Date().toISOString() })
 );
 
 // Public shareable profile page (used by the profile tab share link)
@@ -174,6 +168,7 @@ const auth = new Hono();
 auth.post('/register', handler(authController.register));
 auth.post('/verify-pin', handler(authController.verifyPin));
 auth.post('/google', handler(authController.googleAuth));
+auth.post('/recover', handler(authController.requestPinReset));
 auth.get('/google-debug', handler(authController.googleDebug));
 
 auth.get('/me', middleware(authenticateToken), handler(authController.getMe));
@@ -328,6 +323,7 @@ chat.post('/ai/command', handler(aiController.command));
 // Privacy & security: ghost mode, device sessions, panic wipe.
 chat.get('/privacy', handler(privacyController.getPrivacy));
 chat.patch('/privacy', handler(privacyController.updatePrivacy));
+chat.put('/two-step', handler(privacyController.setTwoStep));
 chat.get('/devices', handler(privacyController.listDevices));
 chat.delete('/devices/:id', handler(privacyController.revokeDevice));
 chat.post('/devices/revoke-others', handler(privacyController.revokeOthers));

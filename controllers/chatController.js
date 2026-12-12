@@ -17,6 +17,8 @@ const mediaService = require('../services/mediaService');
 const botService = require('../services/botService');
 const autoReplyService = require('../services/autoReplyService');
 const aiReplyService = require('../services/aiReplyService');
+const pushPolicy = require('../services/pushPolicy');
+const accountActivity = require('../services/accountActivity');
 const groupService = require('../services/groupService');
 const privacyService = require('../services/privacyService');
 const callService = require('../services/callService');
@@ -382,6 +384,7 @@ exports.syncDelta = async (req, res) => {
   try {
     const userId = req.user.userId;
     const { since, chatId, limit = 200 } = req.query;
+    accountActivity.touch(userId);
     const parsedLimit = Math.min(Math.max(Number(limit) || 200, 1), 500);
     const now = new Date();
 
@@ -558,6 +561,7 @@ exports.signalTyping = async (req, res) => {
  */
 exports.heartbeatPresence = async (req, res) => {
   try {
+    accountActivity.touch(req.user.userId);
     const { clientId = '', clientTs = 0 } = req.body || {};
     const result = await presenceService.markUserOnline(req.user.userId, {
       clientId: typeof clientId === 'string' ? clientId : '',
@@ -628,9 +632,13 @@ exports.getOrCreateConversation = async (req, res) => {
     }).populate('participants', USER_PUBLIC_FIELDS);
 
     if (!chat) {
+      const me = await User.findById(currentUserId).select(
+        'defaultSelfDestructSeconds'
+      );
       chat = await PrivateChat.create({
         participants: [currentUserId, recipientId],
         unreadCounts: new Map(),
+        selfDestructTimer: me?.defaultSelfDestructSeconds || 0,
       });
       chat = await chat.populate('participants', USER_PUBLIC_FIELDS);
     }
@@ -1298,11 +1306,11 @@ exports.sendMessage = async (req, res) => {
       const pushTask = (async () => {
         try {
           const recUsers = await User.find({ _id: { $in: pushRecipients } }).select(
-            'fcmToken'
+            pushPolicy.RECIPIENT_FIELDS
           );
           await Promise.all(
             recUsers
-              .filter((u) => u.fcmToken)
+              .filter((u) => u.fcmToken && pushPolicy.wantsPush(u, chat, senderId))
               .map((u) =>
                 fcmService
                   .sendStealthNotification(u.fcmToken, {
@@ -2012,12 +2020,27 @@ exports.pollGhostNotifications = async (req, res) => {
 
     const sinceDate = since ? new Date(since) : new Date(Date.now() - 3600000);
 
-    const chats = await PrivateChat.find({ participants: userId }).select('_id');
-    const chatIds = chats.map((c) => c._id);
+    const chats = await PrivateChat.find({ participants: userId }).select(
+      '_id mutedBy isGroup'
+    );
+    const me =
+      typeof User.findById === 'function'
+        ? await User.findById(userId).select('notificationPrefs privacy')
+        : null;
+    // Muted chats, switched-off chat kinds and blocked senders raise no alert.
+    const prefs = me?.notificationPrefs || {};
+    const chatIds = chats
+      .filter(
+        (c) =>
+          prefs.enabled !== false &&
+          !pushPolicy.isMuted(c, userId) &&
+          (c.isGroup ? prefs.groups !== false : prefs.privateChats !== false)
+      )
+      .map((c) => c._id);
 
     const unreadMessages = await Message.find({
       chatId: { $in: chatIds },
-      senderId: { $ne: userId },
+      senderId: { $nin: [userId, ...(me?.privacy?.blocked || [])] },
       isRead: false,
       timestamp: { $gt: sinceDate },
     })

@@ -72,7 +72,15 @@ function normalizeEntry(entry) {
 function normalizePrivacy(privacy) {
   const out = {};
   for (const key of PRIVACY_KEYS) out[key] = normalizeEntry(privacy && privacy[key]);
+  out.blocked = normalizeIdList(privacy && privacy.blocked);
   return out;
+}
+
+/** Whether the owner of `privacy` has blocked `viewerId`. */
+function isBlocked(privacy, viewerId) {
+  const list = privacy && privacy.blocked;
+  const vid = toIdString(viewerId);
+  return !!vid && Array.isArray(list) && list.some((id) => toIdString(id) === vid);
 }
 
 /**
@@ -87,6 +95,7 @@ function canView(privacy, key, viewerId, options = {}) {
   const entry = normalizeEntry(privacy && privacy[key]);
   const vid = toIdString(viewerId);
   if (!vid) return entry.audience === AUDIENCE_EVERYBODY;
+  if (isBlocked(privacy, vid)) return false;
 
   if (entry.neverShare.includes(vid)) return false;
   if (entry.alwaysShare.includes(vid)) return true;
@@ -227,6 +236,7 @@ module.exports = {
   normalizePrivacy,
   canView,
   canMessage,
+  isBlocked,
   contactIdsFor,
   redactContactView,
   redactProfileFields,

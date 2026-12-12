@@ -175,7 +175,11 @@ exports.command = async (req, res) => {
     const contacts = Array.isArray(req.body?.contacts)
       ? req.body.contacts.map((c) => String(c)).slice(0, 60)
       : [];
-    const parsed = await nimService.parseCommand({ text, contacts });
+    const parsed = await nimService.parseCommand({
+      text,
+      contacts,
+      tzOffsetMinutes: req.body?.tzOffsetMinutes,
+    });
     if (!parsed) {
       return res.status(502).json({ error: 'The assistant could not respond' });
     }

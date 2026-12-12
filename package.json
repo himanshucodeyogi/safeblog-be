@@ -14,6 +14,7 @@
                     "test:privacy:features":  "node test/privacy_features_test.js",
                     "test:overlap":  "node test/chat_query_overlap_test.js",
                     "test:calls":  "node test/call_signalling_test.js",
+                    "test:account":  "node test/account_features_test.js",
                     "cf:dev":  "wrangler dev",
                     "cf:deploy":  "wrangler deploy",
                     "cf:tail":  "wrangler tail",

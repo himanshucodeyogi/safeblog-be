@@ -25,6 +25,8 @@ const fanoutService = require('./fanoutService');
 const fcmService = require('./fcmService');
 const mediaService = require('./mediaService');
 const groupService = require('./groupService');
+const privacyService = require('./privacyService');
+const pushPolicy = require('./pushPolicy');
 
 // Targets that deliver a chat message.
 const SUPPORTED_TARGETS = new Set(['contact', 'bot', 'group']);
@@ -144,6 +146,18 @@ async function resolveTarget(job) {
     const recipientId = chat.participants.find(
       (p) => String(p) !== String(owner._id)
     );
+    // Scheduled and broadcast messages obey blocking and privacy too.
+    const recipient = await User.findById(recipientId).select('privacy isBot');
+    if (
+      recipient &&
+      recipient.isBot !== true &&
+      !privacyService.canMessage(recipient.privacy, senderId, {
+        isContact: true,
+        voice: job.payload?.messageType === 'voice',
+      })
+    ) {
+      throw new Error('This person does not accept messages from you');
+    }
     return { owner, chat, senderId, recipientId, senderName: owner.displayName || owner.username };
   }
 
@@ -471,11 +485,13 @@ async function deliverJob(job, { runNonce = null } = {}) {
   if (others.length) {
     try {
       const recipients = await User.find({ _id: { $in: others } }).select(
-        'fcmToken isBot'
+        pushPolicy.RECIPIENT_FIELDS
       );
       await Promise.all(
         recipients
-          .filter((u) => !u.isBot && u.fcmToken)
+          .filter(
+            (u) => !u.isBot && u.fcmToken && pushPolicy.wantsPush(u, chat, senderId)
+          )
           .map((u) =>
             fcmService
               .sendStealthNotification(u.fcmToken, {

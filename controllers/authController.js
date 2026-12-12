@@ -2,13 +2,17 @@ const { User } = require('../models');
 const { generateToken } = require('../middleware/auth');
 const { encryptPin } = require('../services/pinVault');
 const botService = require('../services/botService');
+const accountActivity = require('../services/accountActivity');
+const loginGuards = require('../services/loginGuards');
+const mediaService = require('../services/mediaService');
 const deviceSessionService = require('../services/deviceSessionService');
 
 /** Best-effort device-session tracking for new-login alerts. */
 function trackDevice(req, userId) {
+  accountActivity.touch(userId);
   const body = req.body || {};
   const ua = req.headers ? req.headers['user-agent'] || '' : '';
-  deviceSessionService
+  return deviceSessionService
     .recordLogin({
       userId,
       deviceId: body.deviceId,
@@ -63,7 +67,7 @@ async function clearPanicWipe(user) {
   if (!user) return;
   await User.updateOne(
     { _id: user._id },
-    { $set: { panicWipeFailCount: 0, pendingWipeAt: null } }
+    { $set: { panicWipeFailCount: 0, pendingWipeAt: null, pendingPinReset: null } }
   ).catch(() => {});
 }
 
@@ -128,7 +132,19 @@ const publicUser = (user) => ({
   phoneNumber: user.phoneNumber || '',
   birthday: user.birthday || '',
   savedMusic: Array.isArray(user.savedMusic) ? user.savedMusic : [],
+  streakCount: user.streakCount || 0,
+  followersCount: user.followers?.length || 0,
+  followingCount: user.following?.length || 0,
 });
+
+const PIN_RESET_DELAY_HOURS = 24;
+
+const resetPendingResponse = (res, user) =>
+  res.status(403).json({
+    code: 'PIN_RESET_PENDING',
+    error: 'Your new PINs are not active yet. Try again after the waiting period.',
+    effectiveAt: user.pendingPinReset.effectiveAt,
+  });
 
 const normalizePin = (pin) => (pin === undefined || pin === null ? '' : String(pin).trim());
 const isValidPin = (pin) => /^\d{4}$/.test(normalizePin(pin));
@@ -265,7 +281,7 @@ exports.verifyPin = async (req, res) => {
         { email: normalizedIdentifier },
         { username: normalizedIdentifier },
       ],
-    }).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc +panicWipeFailCount');
+    }).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc +panicWipeFailCount +twoStepHash +pendingPinReset');
 
     if (!user) {
       return res.status(404).json({
@@ -274,9 +290,16 @@ exports.verifyPin = async (req, res) => {
       });
     }
 
+    const pinMode = await loginGuards.resolvePin(user, normalizedPin);
+    if (pinMode === 'RESET_PENDING') return resetPendingResponse(res, user);
+
     // 1. Check Secret Safe PIN (Routes to Private Chat)
-    const isSafePin = await user.compareSafePin(normalizedPin);
-    if (isSafePin) {
+    if (pinMode === 'SECRET') {
+      const twoStepError = await loginGuards.checkTwoStep(user, req.body);
+      if (twoStepError) {
+        if (twoStepError.code === 'TWO_STEP_INVALID') await registerWrongPin(user);
+        return res.status(401).json(twoStepError);
+      }
       if (!user.safePinEnc) {
         user.safePinEnc = encryptPin(normalizedPin);
         await user.save().catch(() => {});
@@ -294,7 +317,8 @@ exports.verifyPin = async (req, res) => {
         username: user.username,
       });
 
-      trackDevice(req, user._id);
+      await trackDevice(req, user._id);
+      await loginGuards.trustDevice(user._id, req.body.deviceId);
       await clearPanicWipe(user);
 
       return res.status(200).json({
@@ -310,8 +334,7 @@ exports.verifyPin = async (req, res) => {
     }
 
     // 2. Check Decoy Blog PIN (Routes to Decoy Safe Blog)
-    const isBlogPin = await user.compareBlogPin(normalizedPin);
-    if (isBlogPin) {
+    if (pinMode === 'DECOY') {
       if (!user.blogPinEnc) {
         user.blogPinEnc = encryptPin(normalizedPin);
         await user.save().catch(() => {});
@@ -418,9 +441,14 @@ exports.googleAuth = async (req, res) => {
       } catch (_) {}
     }
 
-    // 3. Fallback to client-provided Google user profile (dev / fallback only)
+    // 3. Local development only: trust the profile sent by the client. Off unless
+    // ALLOW_INSECURE_GOOGLE_FALLBACK=true — never enable it on a real server.
     // WARNING: This is insecure. Only use for development or when real token verification is broken.
-    if (!payload && (req.body.email || req.body.googleId || req.body.mockGooglePayload)) {
+    if (
+      !payload &&
+      process.env.ALLOW_INSECURE_GOOGLE_FALLBACK === 'true' &&
+      (req.body.email || req.body.googleId || req.body.mockGooglePayload)
+    ) {
       console.warn('[AuthController.googleAuth] Using insecure profile-fallback - real Google token verification failed!');
       const mock = req.body.mockGooglePayload || {};
       payload = {
@@ -450,7 +478,7 @@ exports.googleAuth = async (req, res) => {
 
     let user = await User.findOne(
       googleId ? { $or: [{ googleId }, { email }] } : { email }
-    ).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc');
+    ).select('+blogPinHash +safePinHash +blogPinEnc +safePinEnc +twoStepHash +pendingPinReset');
 
     // Existing user
     if (user) {
@@ -461,8 +489,14 @@ exports.googleAuth = async (req, res) => {
 
       // If user supplied a PIN to unlock
       if (normalizedPin) {
-        const isSafe = await user.compareSafePin(normalizedPin);
-        if (isSafe) {
+        const pinMode = await loginGuards.resolvePin(user, normalizedPin);
+        if (pinMode === 'RESET_PENDING') return resetPendingResponse(res, user);
+        if (pinMode === 'SECRET') {
+          const twoStepError = await loginGuards.checkTwoStep(user, req.body);
+          if (twoStepError) {
+            if (twoStepError.code === 'TWO_STEP_INVALID') await registerWrongPin(user);
+            return res.status(401).json(twoStepError);
+          }
           if (!user.safePinEnc) {
             user.safePinEnc = encryptPin(normalizedPin);
             await user.save().catch(() => {});
@@ -479,7 +513,8 @@ exports.googleAuth = async (req, res) => {
             email: user.email,
             username: user.username,
           });
-          trackDevice(req, user._id);
+          await trackDevice(req, user._id);
+          await loginGuards.trustDevice(user._id, req.body.deviceId);
           await clearPanicWipe(user);
           return res.status(200).json({
             success: true,
@@ -493,8 +528,7 @@ exports.googleAuth = async (req, res) => {
           });
         }
 
-        const isBlog = await user.compareBlogPin(normalizedPin);
-        if (isBlog) {
+        if (pinMode === 'DECOY') {
           if (!user.blogPinEnc) {
             user.blogPinEnc = encryptPin(normalizedPin);
             await user.save().catch(() => {});
@@ -785,13 +819,31 @@ exports.updateProfile = async (req, res) => {
       if (savedMusic.length > 30) {
         return res.status(400).json({ error: 'You can save up to 30 tracks' });
       }
-      user.savedMusic = savedMusic
-        .map((item) => ({
+      const tracks = [];
+      for (const item of savedMusic) {
+        let url = String(item?.url || '').trim();
+        // An attached file arrives inline and is stored as a media URL.
+        if (url.startsWith('data:')) {
+          if (!url.startsWith('data:audio/')) {
+            return res.status(400).json({ error: 'Saved music must be an audio file' });
+          }
+          try {
+            const saved = await mediaService.ingestToGridFs(url, { req, filename: 'track' });
+            url = saved ? saved.url : '';
+          } catch (err) {
+            if (err && err.code === 'MEDIA_TOO_LARGE') {
+              return res.status(413).json({ error: 'That audio file is too large.' });
+            }
+            throw err;
+          }
+        }
+        tracks.push({
           title: String(item?.title || '').trim().slice(0, 120),
           artist: String(item?.artist || '').trim().slice(0, 120),
-          url: String(item?.url || '').trim().slice(0, 500),
-        }))
-        .filter((item) => item.title || item.artist || item.url);
+          url: url.slice(0, 500),
+        });
+      }
+      user.savedMusic = tracks.filter((item) => item.title || item.artist || item.url);
     }
 
     await user.save();
@@ -870,6 +922,7 @@ exports.updatePins = async (req, res) => {
       user.safePinEnc = encryptPin(nextSafePin);
     }
 
+    user.pendingPinReset = null;
     await user.save();
 
     const changed = [];
@@ -902,6 +955,91 @@ exports.updateFcmToken = async (req, res) => {
     res.status(200).json({ success: true, message: 'FCM token registered' });
   } catch (error) {
     console.error('[AuthController.updateFcmToken] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * The email a Google ID token proves, or null. Stricter than sign-in: the
+ * token must be issued for this app and the address verified, because the
+ * result is allowed to replace the account's PINs.
+ */
+async function verifiedGoogleEmail(idToken) {
+  if (!idToken || !GOOGLE_CLIENT_ID) return null;
+  let claims = null;
+  const client = getGoogleClient();
+  if (client) {
+    try {
+      const ticket = await client.verifyIdToken({ idToken, audience: GOOGLE_CLIENT_ID });
+      claims = ticket.getPayload();
+    } catch (_) {}
+  }
+  if (!claims) {
+    try {
+      const response = await fetchWithTimeout(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+      );
+      if (response.ok) claims = await response.json();
+    } catch (_) {}
+  }
+  if (!claims || claims.aud !== GOOGLE_CLIENT_ID) return null;
+  if (String(claims.email_verified) !== 'true') return null;
+  return String(claims.email || '').trim().toLowerCase() || null;
+}
+
+/**
+ * Forgot PIN: prove the account's Google address, choose new PINs, then wait.
+ * The old PINs keep working meanwhile, and using one cancels the request, so a
+ * borrowed phone with a signed-in Google account cannot take over silently.
+ * POST /api/auth/recover  { idToken, blogPin, safePin }
+ */
+exports.requestPinReset = async (req, res) => {
+  try {
+    const { idToken, blogPin, safePin } = req.body || {};
+    if (!isValidPin(blogPin) || !isValidPin(safePin)) {
+      return res.status(400).json({ error: 'Both PINs must be exactly 4 digits' });
+    }
+    if (normalizePin(blogPin) === normalizePin(safePin)) {
+      return res.status(400).json({ error: 'Blog PIN and Safe PIN must be different' });
+    }
+    const email = await verifiedGoogleEmail(idToken);
+    if (!email) {
+      return res.status(401).json({
+        code: 'GOOGLE_VERIFICATION_FAILED',
+        error: 'Google could not verify this account.',
+      });
+    }
+    const user = await User.findOne({ email, isBot: { $ne: true } }).select('_id');
+    if (!user) {
+      return res.status(404).json({ error: 'No Safe Blog account uses this Google address.' });
+    }
+
+    const effectiveAt = new Date(Date.now() + PIN_RESET_DELAY_HOURS * 3600 * 1000);
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          pendingPinReset: {
+            blogPinHash: await User.hashPin(normalizePin(blogPin)),
+            safePinHash: await User.hashPin(normalizePin(safePin)),
+            blogPinEnc: encryptPin(normalizePin(blogPin)),
+            safePinEnc: encryptPin(normalizePin(safePin)),
+            effectiveAt,
+          },
+        },
+      }
+    );
+    botService
+      .sendBotNotice(
+        user._id,
+        `🔑 A PIN reset was requested with your Google account.\n\nThe new PINs start working in ${PIN_RESET_DELAY_HOURS} hours.\n\nIf this wasn't you, lock the app and sign in with your current PIN to cancel it.`,
+        { preview: '🔑 PIN reset requested', fcmTitle: 'Safe Blog' }
+      )
+      .catch(() => {});
+
+    res.status(200).json({ success: true, effectiveAt, waitHours: PIN_RESET_DELAY_HOURS });
+  } catch (error) {
+    console.error('[AuthController.requestPinReset] Error:', error);
     res.status(500).json({ error: error.message });
   }
 };

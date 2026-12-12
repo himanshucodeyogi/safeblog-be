@@ -10,6 +10,7 @@ const ScheduledJob = require('../models/ScheduledJob');
 const { deliverJob } = require('./scheduledSendService');
 const selfDestructService = require('./selfDestructService');
 const panicWipeService = require('./panicWipeService');
+const accountDeletionService = require('./accountDeletionService');
 
 const MAX_ATTEMPTS = 3;
 // A job left in `processing` for longer than this is presumed crashed and is
@@ -80,7 +81,12 @@ async function runDueJobs({ limit = 25, now = new Date() } = {}) {
   try {
     await panicWipeService.runDueWipes({ now });
   } catch (err) {
-    console.error('[Scheduler] panic-wipe sweep failed:', err.message);
+    console.error('[Scheduler] panic wipe sweep failed:', err.message);
+  }
+  try {
+    await accountDeletionService.deleteDueAccounts({ now });
+  } catch (err) {
+    console.error('[Scheduler] account deletion sweep failed:', err.message);
   }
 
   await recoverStaleJobs(now);

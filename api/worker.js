@@ -78,7 +78,9 @@ export { SafeBlogDO };
 // v27 = finished calls are written into the chat as "call" messages
 //       (missed / declined / answered + duration).
 // v28 = the caller's own live stream also receives call-history entries.
-const DO_INSTANCE_NAME = 'safeblog-app-v28';
+// v29 = block/mute/notification rules, two-step password, PIN recovery and
+//       account-settings routes (/api/auth/recover, /api/chat/two-step).
+const DO_INSTANCE_NAME = 'safeblog-app-v29';
 
 export default {
   async fetch(request, env) {

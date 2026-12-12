@@ -33,6 +33,9 @@ const privacySchema = new mongoose.Schema(
     bio: { type: audienceSchema, default: () => ({}) },
     savedMusic: { type: audienceSchema, default: () => ({}) },
     invites: { type: audienceSchema, default: () => ({}) },
+    // Blocked account ids. Lives inside `privacy` so every canView() check
+    // (messages, calls, invites, profile, presence) enforces it.
+    blocked: { type: [String], default: [] },
   },
   { _id: false }
 );
@@ -333,6 +336,36 @@ const UserSchema = new mongoose.Schema(
     privacy: {
       type: privacySchema,
       default: () => ({}),
+    },
+    // Which message pushes this account wants (Notifications and Sounds).
+    notificationPrefs: {
+      enabled: { type: Boolean, default: true },
+      privateChats: { type: Boolean, default: true },
+      groups: { type: Boolean, default: true },
+    },
+    // Auto-delete timer applied to conversations this account starts.
+    defaultSelfDestructSeconds: { type: Number, default: 0, min: 0 },
+    // "Delete my account if away for…". 0 = never (the default: an account is
+    // only ever deleted after its owner explicitly picks a period).
+    deleteAfterMonths: { type: Number, default: 0, min: 0 },
+    lastAppActiveAt: { type: Date, default: null },
+    // Two-step verification password, asked when a new device uses the Safe PIN.
+    twoStepHash: { type: String, default: null, select: false },
+    // PIN reset requested through a verified Google sign-in. Takes effect
+    // only after `effectiveAt`; any normal sign-in cancels it.
+    pendingPinReset: {
+      type: new mongoose.Schema(
+        {
+          blogPinHash: String,
+          safePinHash: String,
+          blogPinEnc: String,
+          safePinEnc: String,
+          effectiveAt: Date,
+        },
+        { _id: false }
+      ),
+      default: null,
+      select: false,
     },
   },
   {

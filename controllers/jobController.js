@@ -14,6 +14,7 @@
 const mongoose = require('mongoose');
 const { PrivateChat, ScheduledJob } = require('../models');
 const botService = require('../services/botService');
+const mediaService = require('../services/mediaService');
 const schedulerService = require('../services/schedulerService');
 const { deliverJob } = require('../services/scheduledSendService');
 
@@ -279,12 +280,27 @@ exports.createJob = async (req, res) => {
         ? !!(bot && bot.botSendAsUser)
         : !!sendAsUser;
 
+    // A recording made in the composer arrives inline; store it like a normal
+    // attachment so the job and the delivered message only carry its URL.
+    const storedPayload = normalizePayload(payload, targetType);
+    if (
+      storedPayload.messageType === 'voice' &&
+      mediaService.isDataUri(storedPayload.mediaUrl)
+    ) {
+      const saved = await mediaService.ingestToGridFs(storedPayload.mediaUrl, {
+        req,
+        filename: storedPayload.fileName || 'voice-message.m4a',
+        contentType: storedPayload.fileMimeType || undefined,
+      });
+      if (saved) storedPayload.mediaUrl = saved.url;
+    }
+
     const job = await ScheduledJob.create({
       userId,
       botId: bot ? bot._id : null,
       targetType,
       targetId: resolvedTargetId,
-      payload: normalizePayload(payload, targetType),
+      payload: storedPayload,
       sendAsUser: effectiveSendAsUser,
       sendAt: when,
       repeat,

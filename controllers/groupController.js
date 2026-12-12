@@ -70,6 +70,26 @@ async function loadGroupForMember(req, res, { populate = true } = {}) {
  * Body: { name, description?, avatarUrl?, visibility?, memberIds?,
  *         welcomeMessage?, wordFilter?, blockLinks?, onlyAdminsCanPost?, autoPin? }
  */
+/** The ids among `memberIds` whose "Invites" privacy lets `userId` add them. */
+async function invitableIds(userId, memberIds) {
+  const ids = (Array.isArray(memberIds) ? memberIds : []).filter((id) =>
+    mongoose.Types.ObjectId.isValid(id)
+  );
+  if (!ids.length) return [];
+  const candidates = await User.find({ _id: { $in: ids } }).select('_id privacy');
+  const contactIds = await privacyService.contactIdsFor(
+    userId,
+    candidates.map((u) => u._id)
+  );
+  return candidates
+    .filter((u) =>
+      privacyService.canView(u.privacy, 'invites', userId, {
+        isContact: contactIds.has(u._id.toString()),
+      })
+    )
+    .map((u) => u._id.toString());
+}
+
 exports.createGroup = async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -86,7 +106,7 @@ exports.createGroup = async (req, res) => {
       description: body.description,
       avatarUrl: body.avatarUrl,
       visibility: body.visibility,
-      memberIds: Array.isArray(body.memberIds) ? body.memberIds : [],
+      memberIds: await invitableIds(userId, body.memberIds),
       welcomeMessage: body.welcomeMessage,
       wordFilter: body.wordFilter,
       blockLinks: body.blockLinks,

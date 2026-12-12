@@ -7,11 +7,75 @@
  * - Panic wipe: erase the account's chat data, statuses, schedules and
  *   templates on demand (used by the wrong-PIN wipe scheduler).
  */
+const mongoose = require('mongoose');
 const { User } = require('../models');
 const deviceSessionService = require('../services/deviceSessionService');
 const presenceService = require('../services/presenceService');
 const panicWipeService = require('../services/panicWipeService');
 const privacyService = require('../services/privacyService');
+const loginGuards = require('../services/loginGuards');
+const accountActivity = require('../services/accountActivity');
+const { MONTH_CHOICES } = require('../services/accountDeletionService');
+
+const SETTINGS_FIELDS =
+  'ghostMode autoReplyEnabled panicWipeEnabled panicWipeDelayHours pendingWipeAt privacy ' +
+  'notificationPrefs defaultSelfDestructSeconds deleteAfterMonths +twoStepHash';
+
+/** The settings payload both privacy endpoints answer with. */
+async function describeSettings(user) {
+  const audiences = privacyService.normalizePrivacy(user.privacy);
+  const rows = audiences.blocked.length
+    ? await User.find({ _id: { $in: audiences.blocked } }).select('username displayName')
+    : [];
+  const prefs = user.notificationPrefs || {};
+  return {
+    ghostMode: !!user.ghostMode,
+    autoReplyEnabled: !!user.autoReplyEnabled,
+    panicWipeEnabled: !!user.panicWipeEnabled,
+    panicWipeDelayHours: user.panicWipeDelayHours || 24,
+    pendingWipeAt: user.pendingWipeAt || null,
+    audiences,
+    blocked: rows.map((u) => ({
+      userId: String(u._id),
+      username: u.username || '',
+      displayName: u.displayName || '',
+    })),
+    notifications: {
+      enabled: prefs.enabled !== false,
+      privateChats: prefs.privateChats !== false,
+      groups: prefs.groups !== false,
+    },
+    defaultAutoDeleteSeconds: user.defaultSelfDestructSeconds || 0,
+    deleteAfterMonths: user.deleteAfterMonths || 0,
+    twoStepEnabled: !!user.twoStepHash,
+  };
+}
+
+/** Apply the non-audience settings of a PATCH body to `user`. */
+function applyAccountSettings(user, body = {}) {
+  const { notifications, defaultAutoDeleteSeconds, deleteAfterMonths } = body;
+  if (notifications && typeof notifications === 'object') {
+    for (const key of ['enabled', 'privateChats', 'groups']) {
+      if (notifications[key] !== undefined) {
+        user.set(`notificationPrefs.${key}`, !!notifications[key]);
+      }
+    }
+  }
+  if (defaultAutoDeleteSeconds !== undefined) {
+    const seconds = Number(defaultAutoDeleteSeconds);
+    if (Number.isFinite(seconds)) {
+      user.defaultSelfDestructSeconds = Math.min(Math.max(Math.round(seconds), 0), 365 * 86400);
+    }
+  }
+  if (deleteAfterMonths !== undefined) {
+    const months = Number(deleteAfterMonths);
+    if (months === 0 || MONTH_CHOICES.includes(months)) {
+      user.deleteAfterMonths = months;
+      // The countdown starts from the moment of choosing, never in the past.
+      user.lastAppActiveAt = new Date();
+    }
+  }
+}
 
 function serializeSession(row, currentDeviceId) {
   return {
@@ -29,21 +93,9 @@ function serializeSession(row, currentDeviceId) {
 /** GET /api/chat/privacy */
 exports.getPrivacy = async (req, res) => {
   try {
-    const user = await User.findById(req.user.userId).select(
-      'ghostMode autoReplyEnabled autoReplyMessage panicWipeEnabled panicWipeDelayHours pendingWipeAt privacy'
-    );
+    const user = await User.findById(req.user.userId).select(SETTINGS_FIELDS);
     if (!user) return res.status(404).json({ error: 'User not found' });
-    res.status(200).json({
-      success: true,
-      privacy: {
-        ghostMode: !!user.ghostMode,
-        autoReplyEnabled: !!user.autoReplyEnabled,
-        panicWipeEnabled: !!user.panicWipeEnabled,
-        panicWipeDelayHours: user.panicWipeDelayHours || 24,
-        pendingWipeAt: user.pendingWipeAt || null,
-        audiences: privacyService.normalizePrivacy(user.privacy),
-      },
-    });
+    res.status(200).json({ success: true, privacy: await describeSettings(user) });
   } catch (error) {
     console.error('[PrivacyController.getPrivacy] Error:', error);
     res.status(500).json({ error: error.message });
@@ -92,6 +144,14 @@ function applyPrivacyPayload(currentPrivacy, body) {
     }
   }
 
+  // Block / unblock are increments so a fresh install cannot wipe the list.
+  const blocked = new Set(merged.blocked);
+  for (const id of [].concat(incoming.block || [])) {
+    if (mongoose.Types.ObjectId.isValid(id)) blocked.add(String(id));
+  }
+  for (const id of [].concat(incoming.unblock || [])) blocked.delete(String(id));
+  merged.blocked = [...blocked];
+
   return merged;
 }
 
@@ -100,8 +160,10 @@ exports.updatePrivacy = async (req, res) => {
   try {
     const { ghostMode, panicWipeEnabled, panicWipeDelayHours } = req.body || {};
 
-    const user = await User.findById(req.user.userId);
+    const user = await User.findById(req.user.userId).select('+twoStepHash');
     if (!user) return res.status(404).json({ error: 'User not found' });
+    accountActivity.touch(req.user.userId);
+    applyAccountSettings(user, req.body);
 
     if (ghostMode !== undefined) user.ghostMode = !!ghostMode;
     if (panicWipeEnabled !== undefined) {
@@ -119,7 +181,11 @@ exports.updatePrivacy = async (req, res) => {
 
     const hasPrivacyPatch =
       req.body &&
-      (req.body.privacy || req.body.audiences || req.body.exceptions);
+      (req.body.privacy ||
+        req.body.audiences ||
+        req.body.exceptions ||
+        req.body.block ||
+        req.body.unblock);
     if (hasPrivacyPatch) {
       const merged = applyPrivacyPayload(user.privacy, req.body);
       user.set('privacy', merged);
@@ -133,16 +199,7 @@ exports.updatePrivacy = async (req, res) => {
       presenceService.markUserOffline(req.user.userId).catch(() => {});
     }
 
-    res.status(200).json({
-      success: true,
-      privacy: {
-        ghostMode: !!user.ghostMode,
-        panicWipeEnabled: !!user.panicWipeEnabled,
-        panicWipeDelayHours: user.panicWipeDelayHours || 24,
-        pendingWipeAt: user.pendingWipeAt || null,
-        audiences: privacyService.normalizePrivacy(user.privacy),
-      },
-    });
+    res.status(200).json({ success: true, privacy: await describeSettings(user) });
   } catch (error) {
     console.error('[PrivacyController.updatePrivacy] Error:', error);
     res.status(500).json({ error: error.message });
@@ -216,6 +273,35 @@ exports.panicWipe = async (req, res) => {
     res.status(200).json({ success: true, wiped });
   } catch (error) {
     console.error('[PrivacyController.panicWipe] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * PUT /api/chat/two-step { currentPin, password, deviceId }
+ * A non-empty password turns two-step verification on (or changes it); an
+ * empty one turns it off. Both need the Safe PIN.
+ */
+exports.setTwoStep = async (req, res) => {
+  try {
+    const { currentPin, password, deviceId } = req.body || {};
+    const user = await User.findById(req.user.userId).select('+safePinHash');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (!currentPin || !(await user.compareSafePin(String(currentPin)))) {
+      return res.status(401).json({ error: 'Safe PIN is incorrect' });
+    }
+    const next = String(password || '');
+    if (next && (next.length < 6 || next.length > 64)) {
+      return res.status(400).json({ error: 'Use 6 to 64 characters' });
+    }
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { twoStepHash: next ? await User.hashPin(next) : null } }
+    );
+    if (next) await loginGuards.trustDevice(user._id, deviceId);
+    res.status(200).json({ success: true, twoStepEnabled: !!next });
+  } catch (error) {
+    console.error('[PrivacyController.setTwoStep] Error:', error);
     res.status(500).json({ error: error.message });
   }
 };
