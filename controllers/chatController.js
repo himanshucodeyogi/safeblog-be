@@ -1673,8 +1673,15 @@ exports.streamChatSSE = async (req, res) => {
   // Instant push for messages broadcast on THIS instance (no 1s wait).
   const onSameInstanceMessage = (msg) => {
     if (!msg || !msg.chatId) return;
-    // Our own outgoing messages already appear via HTTP response
-    if (msg.senderId && msg.senderId.toString() === userId) return;
+    // Our own outgoing messages already appear via HTTP response - except
+    // call history entries, which the server writes on the caller's behalf.
+    if (
+      msg.senderId &&
+      msg.senderId.toString() === userId &&
+      msg.messageType !== 'call'
+    ) {
+      return;
+    }
     const cid = msg.chatId.toString();
     if (!userChatIds.has(cid)) return;
     const mid = msg._id ? msg._id.toString() : null;
@@ -1816,7 +1823,10 @@ exports.streamChatSSE = async (req, res) => {
         // 2. Check for new messages from others since lastCheckedTime
         const newMessages = await Message.find({
           chatId: { $in: chatIds },
-          senderId: { $ne: userId },
+          $or: [
+            { senderId: { $ne: userId } },
+            { senderId: userId, messageType: 'call' },
+          ],
           createdAt: { $gt: lastCheckedTime },
         })
           .populate('replyTo', REPLY_POPULATE_FIELDS)

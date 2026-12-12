@@ -342,6 +342,53 @@ async function runTests() {
     assert(editTry.status === 400, `call messages must not be editable (${editTry.status})`);
     console.log('✓ Answered / missed / declined calls appear in the chat, once each\n');
 
+
+    // ------------------------------------------------- caller sees it live
+    console.log('[Test 10] The CALLER\'s own live stream gets the call entry too…');
+    const openStream = async (token) => {
+      const ctrl = new AbortController();
+      const res = await fetch(`${baseUrl}/api/chat/stream`, {
+        headers: auth(token),
+        signal: ctrl.signal,
+      });
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      const box = { text: '' };
+      (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            box.text += dec.decode(value, { stream: true });
+          }
+        } catch (_) {}
+      })();
+      return { box, close: () => ctrl.abort() };
+    };
+    const waitFor = async (fn, ms = 8000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fn()) return true;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return false;
+    };
+    const callerStream = await openStream(A.token);
+    const calleeStream = await openStream(B.token);
+    await waitFor(() => callerStream.box.text.includes('connected') && calleeStream.box.text.includes('connected'));
+    hc = await post(A.token, '/api/chat/calls', { calleeId: B.user.id, type: 'voice' });
+    await patch(A.token, `/api/chat/calls/${hc.data.call.id}`, { status: 'ended' });
+    // Match THIS call's id: a fresh stream also replays older messages.
+    const liveCallId = hc.data.call.id;
+    const sawCall = (st) =>
+      st.box.text.includes('event: new_message') &&
+      st.box.text.includes(`"callId":"${liveCallId}"`);
+    assert(await waitFor(() => sawCall(callerStream)), 'caller never received its call entry over SSE');
+    assert(await waitFor(() => sawCall(calleeStream)), 'callee never received the call entry over SSE');
+    callerStream.close();
+    calleeStream.close();
+    console.log('✓ Caller and callee both get the call entry instantly\n');
+
     console.log('====================================================');
     console.log('   All Call Signalling Tests PASSED!                  ');
     console.log('====================================================');
