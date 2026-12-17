@@ -156,6 +156,7 @@ async function handleChatStream(request, ctx = null) {
   let onSameInstanceTyping = null;
   let onSameInstanceReaction = null;
   let onSameInstanceMessageEdit = null;
+  let onSameInstanceMessageDeleted = null;
   let onSameInstancePresence = null;
   let onSameInstanceCallSignal = null;
 
@@ -169,6 +170,7 @@ async function handleChatStream(request, ctx = null) {
     if (onSameInstanceTyping) sseService.off('typing', onSameInstanceTyping);
     if (onSameInstanceReaction) sseService.off('message_reaction', onSameInstanceReaction);
     if (onSameInstanceMessageEdit) sseService.off('message_edit', onSameInstanceMessageEdit);
+    if (onSameInstanceMessageDeleted) sseService.off('message_deleted', onSameInstanceMessageDeleted);
     if (onSameInstancePresence) sseService.off('presence', onSameInstancePresence);
     if (onSameInstanceCallSignal) sseService.off('call_signal', onSameInstanceCallSignal);
 
@@ -315,6 +317,19 @@ async function handleChatStream(request, ctx = null) {
         });
       };
       sseService.on('message_edit', onSameInstanceMessageEdit);
+
+      onSameInstanceMessageDeleted = (event) => {
+        if (!event || !event.chatId || !event.messageId) return;
+        const cid = event.chatId.toString();
+        if (!matchesUserChat(cid, participantIds)) return;
+        if (chatIdFilter && chatIdFilter !== cid) return;
+        send('message_deleted', {
+          chatId: cid,
+          messageId: event.messageId.toString(),
+          deletedAt: event.deletedAt || new Date().toISOString(),
+        });
+      };
+      sseService.on('message_deleted', onSameInstanceMessageDeleted);
 
       onSameInstancePresence = (event, participantIds) => {
         if (!event || !event.userId) return;

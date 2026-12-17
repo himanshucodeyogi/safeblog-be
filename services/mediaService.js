@@ -32,9 +32,28 @@ const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
 let _bucket = null;
 
 function jwtSecret() {
-  return (
-    process.env.JWT_SECRET || process.env.FANOUT_SECRET || 'safeblog-media'
-  );
+  // No hard-coded fallback: a published constant would let anyone forge the
+  // HMAC on /api/media/:id and fetch other people's attachments.
+  let deployed = process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL === '1' ||
+    process.env.CF_PAGES === '1';
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      /Cloudflare-Workers/i.test(String(navigator.userAgent || ''))
+    ) {
+      deployed = true;
+    }
+  } catch (_) {}
+  const secret =
+    (process.env.JWT_SECRET || process.env.FANOUT_SECRET || '').trim() ||
+    (deployed ? '' : 'safeblog-media-dev-only');
+  if (!secret) {
+    throw new Error(
+      '[mediaService] JWT_SECRET (or FANOUT_SECRET) must be set to sign media URLs.'
+    );
+  }
+  return secret;
 }
 
 /** Lazily create (and cache) the GridFS bucket on the live connection. */

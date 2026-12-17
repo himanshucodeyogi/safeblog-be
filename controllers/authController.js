@@ -1,4 +1,4 @@
-const { User } = require('../models');
+const { User, DeviceSession } = require('../models');
 const { generateToken } = require('../middleware/auth');
 const { encryptPin } = require('../services/pinVault');
 const botService = require('../services/botService');
@@ -26,21 +26,126 @@ function trackDevice(req, userId) {
 
 // Wrong PINs before a panic wipe is armed (a single typo must never queue one).
 const PANIC_WIPE_FAIL_THRESHOLD = 3;
+// A duress unlock is a burst of misses in one sitting. Older misses (a typo
+// last month) must not accumulate into a wipe, so the streak expires.
+const PANIC_WIPE_WINDOW_MS = 15 * 60 * 1000;
+
+// PIN brute-force protection. A 4-digit PIN is only 10,000 combinations, so an
+// unthrottled `/verify-pin` is guessable in minutes. The counter lives on the
+// user document so the limit also holds across serverless instances and
+// Cloudflare nodes (an in-memory Map would reset with every cold start).
+const PIN_RATE_WINDOW_MS = 10 * 60 * 1000;
+const PIN_RATE_MAX_FAILS = 8;
+const PIN_RATE_LOCKOUT_MS = 15 * 60 * 1000;
+
+/** Remaining attempts / lockout for this account. */
+function pinRateStatus(user, now = Date.now()) {
+  const lockedUntil = user.pinLockedUntil
+    ? new Date(user.pinLockedUntil).getTime()
+    : 0;
+  if (lockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.ceil((lockedUntil - now) / 1000),
+    };
+  }
+  const windowStart = user.pinFailWindowStart
+    ? new Date(user.pinFailWindowStart).getTime()
+    : 0;
+  const count = Number(user.pinFailWindowCount || 0);
+  if (!windowStart || now - windowStart > PIN_RATE_WINDOW_MS) {
+    return { allowed: true, count: 0, windowStart: now };
+  }
+  if (count >= PIN_RATE_MAX_FAILS) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.ceil(PIN_RATE_LOCKOUT_MS / 1000),
+    };
+  }
+  return { allowed: true, count, windowStart };
+}
+
+/** 429 payload shared by every PIN sign-in path. */
+function rateLimitedResponse(res, status) {
+  const minutes = Math.max(1, Math.ceil((status.retryAfterSec || 60) / 60));
+  return res.status(429).json({
+    error: `Too many incorrect PIN attempts. Try again in ${minutes} minute${
+      minutes === 1 ? '' : 's'
+    }.`,
+    code: 'RATE_LIMITED',
+    retryAfterSec: status.retryAfterSec || 60,
+  });
+}
+
+/** Count one wrong PIN toward the lockout window. Best-effort, never throws. */
+async function recordPinFailure(user) {
+  if (!user) return;
+  try {
+    const now = Date.now();
+    const status = pinRateStatus(user, now);
+    const windowStart = status.windowStart || now;
+    const count = (status.count || 0) + 1;
+    const update = {
+      pinFailWindowStart: new Date(windowStart),
+      pinFailWindowCount: count,
+    };
+    if (count >= PIN_RATE_MAX_FAILS) {
+      update.pinLockedUntil = new Date(now + PIN_RATE_LOCKOUT_MS);
+      update.pinFailWindowCount = 0;
+      update.pinFailWindowStart = null;
+    }
+    await User.updateOne({ _id: user._id }, { $set: update });
+  } catch (_) {}
+}
 
 /**
- * Register a wrong PIN. After [PANIC_WIPE_FAIL_THRESHOLD] consecutive misses
- * on an account with the safety net enabled, queue a data wipe for
- * `panicWipeDelayHours` later. Best-effort, never throws.
+ * Register a wrong PIN. After [PANIC_WIPE_FAIL_THRESHOLD] misses in one short
+ * window — from a device this account has actually used — queue a data wipe
+ * for `panicWipeDelayHours` later. Best-effort, never throws.
+ *
+ * The device check matters: without it, anyone who knows a username could
+ * erase that person's data by typing three wrong PINs.
  */
-async function registerWrongPin(user) {
+async function registerWrongPin(user, req) {
   if (!user || !user.panicWipeEnabled) return;
+
+  // Only a device that has signed in before can arm the destructive wipe.
+  const deviceId = String(req?.body?.deviceId || '').trim().slice(0, 128);
+  if (!deviceId) return;
   try {
+    const knownDevice = await DeviceSession.exists({
+      userId: user._id,
+      deviceId,
+      revokedAt: null,
+    });
+    if (!knownDevice) return;
+  } catch (_) {
+    return;
+  }
+
+  try {
+    const now = new Date();
     const fresh = await User.findOneAndUpdate(
       { _id: user._id },
       { $inc: { panicWipeFailCount: 1 } },
       { new: true }
-    ).select('panicWipeFailCount panicWipeDelayHours pendingWipeAt');
+    ).select(
+      'panicWipeFailCount panicWipeDelayHours pendingWipeAt panicWipeFirstFailAt'
+    );
     if (!fresh) return;
+
+    const firstFailAt = fresh.panicWipeFirstFailAt
+      ? new Date(fresh.panicWipeFirstFailAt)
+      : null;
+    if (!firstFailAt || now - firstFailAt > PANIC_WIPE_WINDOW_MS) {
+      // Stale streak: start a new window instead of carrying old typos over.
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { panicWipeFirstFailAt: now, panicWipeFailCount: 1 } }
+      ).catch(() => {});
+      return;
+    }
+
     const fails = fresh.panicWipeFailCount || 0;
     if (fails < PANIC_WIPE_FAIL_THRESHOLD || fresh.pendingWipeAt) return;
 
@@ -67,7 +172,18 @@ async function clearPanicWipe(user) {
   if (!user) return;
   await User.updateOne(
     { _id: user._id },
-    { $set: { panicWipeFailCount: 0, pendingWipeAt: null, pendingPinReset: null } }
+    {
+      $set: {
+        panicWipeFailCount: 0,
+        panicWipeFirstFailAt: null,
+        pendingWipeAt: null,
+        pendingPinReset: null,
+        // A successful sign-in also clears the brute-force lockout.
+        pinFailWindowStart: null,
+        pinFailWindowCount: 0,
+        pinLockedUntil: null,
+      },
+    }
   ).catch(() => {});
 }
 
@@ -290,6 +406,11 @@ exports.verifyPin = async (req, res) => {
       });
     }
 
+    // Brute-force guard: check BEFORE comparing the PIN (a 4-digit space is
+    // only 10,000 guesses).
+    const pinRate = pinRateStatus(user);
+    if (!pinRate.allowed) return rateLimitedResponse(res, pinRate);
+
     const pinMode = await loginGuards.resolvePin(user, normalizedPin);
     if (pinMode === 'RESET_PENDING') return resetPendingResponse(res, user);
 
@@ -297,7 +418,10 @@ exports.verifyPin = async (req, res) => {
     if (pinMode === 'SECRET') {
       const twoStepError = await loginGuards.checkTwoStep(user, req.body);
       if (twoStepError) {
-        if (twoStepError.code === 'TWO_STEP_INVALID') await registerWrongPin(user);
+        if (twoStepError.code === 'TWO_STEP_INVALID') {
+          await registerWrongPin(user, req);
+          await recordPinFailure(user);
+        }
         return res.status(401).json(twoStepError);
       }
       if (!user.safePinEnc) {
@@ -360,7 +484,8 @@ exports.verifyPin = async (req, res) => {
     }
 
     // Neither PIN matched — count the miss and maybe arm the panic wipe.
-    await registerWrongPin(user);
+    await registerWrongPin(user, req);
+    await recordPinFailure(user);
     return res.status(401).json({
       error: 'Incorrect PIN entered. Please try again.',
       code: 'INVALID_PIN',
@@ -489,12 +614,18 @@ exports.googleAuth = async (req, res) => {
 
       // If user supplied a PIN to unlock
       if (normalizedPin) {
+        const pinRate = pinRateStatus(user);
+        if (!pinRate.allowed) return rateLimitedResponse(res, pinRate);
+
         const pinMode = await loginGuards.resolvePin(user, normalizedPin);
         if (pinMode === 'RESET_PENDING') return resetPendingResponse(res, user);
         if (pinMode === 'SECRET') {
           const twoStepError = await loginGuards.checkTwoStep(user, req.body);
           if (twoStepError) {
-            if (twoStepError.code === 'TWO_STEP_INVALID') await registerWrongPin(user);
+            if (twoStepError.code === 'TWO_STEP_INVALID') {
+              await registerWrongPin(user, req);
+              await recordPinFailure(user);
+            }
             return res.status(401).json(twoStepError);
           }
           if (!user.safePinEnc) {
@@ -552,7 +683,8 @@ exports.googleAuth = async (req, res) => {
           });
         }
 
-        await registerWrongPin(user);
+        await registerWrongPin(user, req);
+        await recordPinFailure(user);
         return res.status(401).json({
           error: 'Incorrect PIN entered.',
           code: 'INVALID_PIN',

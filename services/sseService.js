@@ -152,6 +152,25 @@ class SSEService extends EventEmitter {
   }
 
   /**
+   * Broadcast a "message deleted" tombstone so open conversations remove the
+   * bubble immediately instead of waiting for the next delta sync.
+   */
+  broadcastMessageDeleted(deleteData, participantIds = []) {
+    this.emit('message_deleted', deleteData, participantIds);
+    participantIds.forEach((participantId) => {
+      const pidStr = participantId.toString();
+      if (this.clients.has(pidStr)) {
+        const clientSet = this.clients.get(pidStr);
+        for (const client of clientSet) {
+          if (!client.chatId || client.chatId === deleteData.chatId.toString()) {
+            this.sendEventToClient(client.res, 'message_deleted', deleteData);
+          }
+        }
+      }
+    });
+  }
+
+  /**
    * Broadcast a user's real-time online/offline presence change to contacts.
    *
    * `presenceEvent.hiddenFor` (optional list of user ids) marks recipients who
