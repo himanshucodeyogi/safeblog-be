@@ -194,6 +194,27 @@ const UserSchema = new mongoose.Schema(
       default: 0,
       select: false,
     },
+    // First miss of the current duress streak. A streak older than the window
+    // restarts, so typos from months apart never accumulate into a wipe.
+    panicWipeFirstFailAt: {
+      type: Date,
+      default: null,
+    },
+    // PIN brute-force protection (see authController.pinRateStatus). Kept on
+    // the document so the limit survives serverless cold starts and is shared
+    // by every Cloudflare/Express node.
+    pinFailWindowStart: {
+      type: Date,
+      default: null,
+    },
+    pinFailWindowCount: {
+      type: Number,
+      default: 0,
+    },
+    pinLockedUntil: {
+      type: Date,
+      default: null,
+    },
     followers: [
       {
         type: mongoose.Schema.Types.ObjectId,

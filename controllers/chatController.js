@@ -234,6 +234,78 @@ exports.searchUsers = async (req, res) => {
   }
 };
 
+/** Id of a reference that may be populated (a document) or raw (an ObjectId). */
+function refId(value) {
+  if (!value) return '';
+  return (value._id || value).toString();
+}
+
+/**
+ * The viewer's "Clear history" point for this chat, or null.
+ *
+ * Clearing is delete-for-me, so the point is per participant: messages at or
+ * before it are hidden from that viewer only.
+ */
+function clearPointFor(chat, userId) {
+  if (!chat || !Array.isArray(chat.clearedFor)) return null;
+  const uid = userId.toString();
+  let latest = null;
+  for (const entry of chat.clearedFor) {
+    if (!entry || refId(entry.userId) !== uid) continue;
+    const at = entry.at ? new Date(entry.at) : null;
+    if (at && !Number.isNaN(at.getTime()) && (!latest || at > latest)) latest = at;
+  }
+  return latest;
+}
+
+/** True when the viewer deleted this conversation (hidden from their list). */
+function isDeletedFor(chat, userId) {
+  if (!chat || !Array.isArray(chat.deletedFor)) return false;
+  const uid = userId.toString();
+  return chat.deletedFor.some((e) => e && refId(e.userId) === uid);
+}
+
+/**
+ * Filter fragment that hides conversations the viewer deleted. Array-of-subdocs
+ * idiom: no element of `deletedFor` may reference the viewer.
+ */
+function notDeletedFor(userId) {
+  return { 'deletedFor.userId': { $ne: new mongoose.Types.ObjectId(userId) } };
+}
+
+/** Set/refresh one per-viewer entry in an array-of-subdocs field. */
+function setViewerStamp(list, userId, at = new Date()) {
+  const uid = userId.toString();
+  const next = (Array.isArray(list) ? list : [])
+    .filter((e) => e && refId(e.userId) !== uid)
+    .map((e) => ({ userId: e.userId, at: e.at }));
+  next.push({ userId, at });
+  return next;
+}
+
+/** Remove one viewer's entry from an array-of-subdocs field. */
+function clearViewerStamp(list, userId) {
+  const uid = userId.toString();
+  return (Array.isArray(list) ? list : [])
+    .filter((e) => e && refId(e.userId) !== uid)
+    .map((e) => ({ userId: e.userId, at: e.at }));
+}
+
+/**
+ * Load a conversation the caller must belong to.
+ * Returns `{ chat }` or `{ error: { status, message } }`.
+ */
+async function requireParticipant(chatId, userId) {
+  const chat = await PrivateChat.findById(chatId);
+  if (!chat) {
+    return { error: { status: 404, message: 'Conversation not found' } };
+  }
+  if (!chat.participants.some((p) => p.toString() === userId.toString())) {
+    return { error: { status: 403, message: 'Not authorized in this conversation' } };
+  }
+  return { chat };
+}
+
 function formatConversationForUser(chat, userId) {
   // unreadCounts is a Map field. With .lean() it arrives as a plain
   // object instead of a Map — support both shapes.
@@ -263,15 +335,26 @@ function formatConversationForUser(chat, userId) {
       ? chat.typingUntil
       : null;
 
+  // Messages the viewer cleared stay hidden until a newer one arrives, so the
+  // cached (shared) preview must not leak back into their list.
+  const clearedAt = clearPointFor(chat, userId);
+  const lastMessageAt = chat.lastMessageAt ? new Date(chat.lastMessageAt) : null;
+  const previewCleared =
+    !!clearedAt && !!lastMessageAt && lastMessageAt <= clearedAt;
+
   return {
     id: chat._id,
     contact: buildContactView(chat, userId),
     lastMessage: {
-      id: chat.lastMessage?._id || null,
-      preview: chat.lastMessagePreview || chat.lastMessage?.text || '',
-      timestamp: chat.lastMessageAt,
-      isOutgoing: chat.lastMessageSender?.toString() === userId.toString(),
-      isRead: chat.lastMessage?.isRead || false,
+      id: previewCleared ? null : chat.lastMessage?._id || null,
+      preview: previewCleared
+        ? ''
+        : chat.lastMessagePreview || chat.lastMessage?.text || '',
+      timestamp: previewCleared ? clearedAt : chat.lastMessageAt,
+      isOutgoing:
+        !previewCleared &&
+        chat.lastMessageSender?.toString() === userId.toString(),
+      isRead: previewCleared ? true : chat.lastMessage?.isRead || false,
     },
     unreadCount,
     isMuted,
@@ -314,6 +397,9 @@ exports.getConversations = async (req, res) => {
 
     const query = {
       participants: userId,
+      // A conversation the viewer deleted stays hidden (delete-for-me) until
+      // the other side sends something new.
+      ...notDeletedFor(userId),
     };
 
     if (archived === 'true') {
@@ -341,6 +427,7 @@ exports.getConversations = async (req, res) => {
     const totalArchived = await PrivateChat.countDocuments({
       participants: userId,
       archivedBy: userId,
+      ...notDeletedFor(userId),
     });
 
     // Sort: Thor Bot first, then pinned chats, then by last message timestamp
@@ -395,7 +482,7 @@ exports.syncDelta = async (req, res) => {
       console.error('[ChatController.syncDelta] Bot ensure failed:', botErr.message);
     }
 
-    const chatQuery = { participants: userId };
+    const chatQuery = { participants: userId, ...notDeletedFor(userId) };
     if (chatId && mongoose.Types.ObjectId.isValid(chatId)) {
       chatQuery._id = chatId;
     }
@@ -467,11 +554,17 @@ exports.syncDelta = async (req, res) => {
           .limit(parsedLimit)
           .lean();
 
+        // Per-viewer clear points: messages the caller cleared must not come
+        // back through a delta sync (the other participant still has them).
+        const clearPoints = new Map();
+
         for (const chat of chats) {
-          if (chat.historyClearedAt && new Date(chat.historyClearedAt) > querySince) {
+          const clearedAt = clearPointFor(chat, userId);
+          if (clearedAt) clearPoints.set(chat._id.toString(), clearedAt);
+          if (clearedAt && clearedAt > querySince) {
             clearedChats.push({
               chatId: chat._id.toString(),
-              clearedAt: new Date(chat.historyClearedAt).toISOString(),
+              clearedAt: clearedAt.toISOString(),
             });
           }
           if (Array.isArray(chat.deletedMessages)) {
@@ -485,6 +578,13 @@ exports.syncDelta = async (req, res) => {
               }
             }
           }
+        }
+
+        if (clearPoints.size > 0) {
+          messages = messages.filter((m) => {
+            const clearedAt = clearPoints.get(m.chatId.toString());
+            return !clearedAt || new Date(m.timestamp) > clearedAt;
+          });
         }
       }
     }
@@ -643,6 +743,13 @@ exports.getOrCreateConversation = async (req, res) => {
       chat = await chat.populate('participants', USER_PUBLIC_FIELDS);
     }
 
+    // Opening the conversation explicitly brings it back for THIS user if they
+    // had deleted it. The other participant's copy is left untouched.
+    if (isDeletedFor(chat, currentUserId)) {
+      chat.deletedFor = clearViewerStamp(chat.deletedFor, currentUserId);
+      await chat.save();
+    }
+
     res.status(200).json({ success: true, conversation: chat });
   } catch (error) {
     console.error('[ChatController.getOrCreateConversation] Error:', error);
@@ -787,6 +894,11 @@ exports.getMessages = async (req, res) => {
     }
 
     const messageQuery = { chatId };
+    // Delete-for-me: messages this viewer cleared never come back.
+    const clearedAt = clearPointFor(chat, userId);
+    if (clearedAt) {
+      messageQuery.timestamp = { $gt: clearedAt };
+    }
     let chronological;
 
     if (since) {
@@ -807,7 +919,10 @@ exports.getMessages = async (req, res) => {
         .lean();
     } else {
       if (before) {
-        messageQuery.timestamp = { $lt: new Date(before) };
+        messageQuery.timestamp = {
+          ...(messageQuery.timestamp || {}),
+          $lt: new Date(before),
+        };
       }
 
       const descMessages = await Message.find(messageQuery)
@@ -1219,6 +1334,9 @@ exports.sendMessage = async (req, res) => {
         // Sending a message clears any live typing indicator for this sender
         typingBy: null,
         typingUntil: null,
+        // A new message re-opens a conversation the viewer had deleted
+        // (delete-for-me hides the chat until the other side writes again).
+        deletedFor: [],
       },
     };
     // Atomic unread bump: `unreadCounts` is a Map stored as {"<userId>": n},
@@ -1385,6 +1503,12 @@ exports.markAsRead = async (req, res) => {
       return res.status(404).json({ error: 'Conversation not found' });
     }
 
+    // Only a participant may mark this conversation as read; otherwise anyone
+    // could forge read receipts for another pair's chat.
+    if (!chat.participants.some((p) => p.toString() === userId.toString())) {
+      return res.status(403).json({ error: 'Not authorized in this conversation' });
+    }
+
     // Mark unread messages received from others as read
     const unreadIds = await Message.find({
       chatId,
@@ -1446,6 +1570,11 @@ exports.addReaction = async (req, res) => {
       return res.status(404).json({ error: 'Message not found' });
     }
 
+    // Reactions were previously open to any SECRET-mode token: the caller must
+    // actually belong to the conversation the message lives in.
+    const { chat, error } = await requireParticipant(message.chatId, userId);
+    if (error) return res.status(error.status).json({ error: error.message });
+
     // Check if user already reacted with this emoji
     const existingIndex = message.reactions.findIndex(
       (r) => r.user.toString() === userId.toString() && r.emoji === emoji
@@ -1460,17 +1589,14 @@ exports.addReaction = async (req, res) => {
     await message.save();
 
     // Broadcast reaction update via SSE
-    const chat = await PrivateChat.findById(message.chatId).select('participants');
-    if (chat) {
-      sseService.broadcastReaction(
-        {
-          messageId: message._id,
-          chatId: message.chatId,
-          reactions: message.reactions,
-        },
-        chat.participants
-      );
-    }
+    sseService.broadcastReaction(
+      {
+        messageId: message._id,
+        chatId: message.chatId,
+        reactions: message.reactions,
+      },
+      chat.participants
+    );
 
     res.status(200).json({
       success: true,
@@ -1751,6 +1877,21 @@ exports.streamChatSSE = async (req, res) => {
   };
   sseService.on('message_edit', onSameInstanceMessageEdit);
 
+  // Same-instance message deletions: drop the bubble in 0ms on both devices
+  // instead of waiting for the next delta sync.
+  const onSameInstanceMessageDeleted = (event) => {
+    if (!event || !event.chatId || !event.messageId) return;
+    const cid = event.chatId.toString();
+    if (!userChatIds.has(cid)) return;
+    if (chatId && chatId !== cid) return;
+    sseService.sendEventToClient(res, 'message_deleted', {
+      chatId: cid,
+      messageId: event.messageId.toString(),
+      deletedAt: event.deletedAt || new Date().toISOString(),
+    });
+  };
+  sseService.on('message_deleted', onSameInstanceMessageDeleted);
+
   // Same-instance presence updates: push online/offline transitions in 0ms.
   const onSameInstancePresence = (event, participantIds) => {
     if (!event || !event.userId) return;
@@ -1995,6 +2136,7 @@ exports.streamChatSSE = async (req, res) => {
     sseService.off('message_read', onSameInstanceReadReceipt);
     sseService.off('typing', onSameInstanceTyping);
     sseService.off('message_edit', onSameInstanceMessageEdit);
+    sseService.off('message_deleted', onSameInstanceMessageDeleted);
     sseService.off('presence', onSameInstancePresence);
     sseService.off('call_signal', onSameInstanceCallSignal);
     removeClient();
@@ -2085,27 +2227,19 @@ exports.clearChatHistory = async (req, res) => {
       return res.status(403).json({ error: 'Not authorized in this conversation' });
     }
 
-    // Delete all messages in this conversation
-    const mediaRows = await Message.find({ chatId })
-      .select('imageMediaId fileMediaId')
-      .lean();
-    const result = await Message.deleteMany({ chatId });
-    await mediaService.removeMany(
-      mediaRows.flatMap((m) => [m.imageMediaId, m.fileMediaId]).filter(Boolean)
-    );
-
-    // Reset preview & record clear tombstone for local-first mobile sync
-    chat.lastMessage = null;
-    chat.lastMessagePreview = '';
-    chat.lastMessageSender = null;
-    chat.historyClearedAt = new Date();
-    chat.deletedMessages = [];
+    // Delete-for-me (Telegram semantics): the caller's copy is hidden and their
+    // device gets a tombstone, but the other participant's history is NOT
+    // deleted. A message that arrives afterwards re-opens the thread.
+    const clearedAt = new Date();
+    chat.clearedFor = setViewerStamp(chat.clearedFor, userId, clearedAt);
+    if (chat.unreadCounts) chat.unreadCounts.set(userId.toString(), 0);
     await chat.save();
 
     res.status(200).json({
       success: true,
-      message: 'Chat history cleared successfully',
-      deletedCount: result.deletedCount,
+      message: 'Chat history cleared for you',
+      clearedAt: clearedAt.toISOString(),
+      deletedCount: 0,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -2134,11 +2268,38 @@ exports.deleteConversation = async (req, res) => {
       return res.status(403).json({ error: 'Not authorized' });
     }
 
+    // Delete-for-me: hide the conversation from this viewer's list. The chat
+    // (and its messages) are only destroyed once EVERY participant has
+    // deleted it, so one person's tap can never wipe the other's history.
+    chat.deletedFor = setViewerStamp(chat.deletedFor, userId, new Date());
+
+    const participants = (chat.participants || [])
+      .map((p) => p.toString())
+      .filter(Boolean);
+    const deletedIds = new Set(
+      (chat.deletedFor || []).map((e) => refId(e.userId))
+    );
+    const everyoneDeleted =
+      // The assistant chat belongs to one person: deleting it really removes it
+      // (the next sync re-provisions a fresh one).
+      chat.isBotChat ||
+      (participants.length > 0 &&
+        participants.every((id) => deletedIds.has(id)));
+
     // The assistant chat is re-provisioned on the next sync; make sure a
     // cached "already ensured" answer cannot suppress that.
     if (chat.isBotChat) botService.forgetBotEnsured(userId);
 
-    // Delete all messages and conversation
+    if (!everyoneDeleted) {
+      await chat.save();
+      return res.status(200).json({
+        success: true,
+        hidden: true,
+        message: 'Conversation deleted for you',
+      });
+    }
+
+    // Last participant out: now the data can actually go.
     const mediaRows = await Message.find({ chatId })
       .select('imageMediaId fileMediaId')
       .lean();
@@ -2150,7 +2311,8 @@ exports.deleteConversation = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message: 'Conversation deleted successfully',
+      hidden: false,
+      message: 'Conversation deleted',
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -2170,10 +2332,8 @@ exports.toggleMute = async (req, res) => {
       return res.status(200).json({ success: true, isMuted: true });
     }
 
-    const chat = await PrivateChat.findById(chatId);
-    if (!chat) {
-      return res.status(404).json({ error: 'Conversation not found' });
-    }
+    const { chat, error } = await requireParticipant(chatId, userId);
+    if (error) return res.status(error.status).json({ error: error.message });
 
     const index = chat.mutedBy ? chat.mutedBy.indexOf(userId) : -1;
     let isMuted = false;
@@ -2213,8 +2373,8 @@ exports.toggleArchive = async (req, res) => {
       return res.status(200).json({ success: true, isArchived: true });
     }
 
-    const chat = await PrivateChat.findById(chatId);
-    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+    const { chat, error } = await requireParticipant(chatId, userId);
+    if (error) return res.status(error.status).json({ error: error.message });
 
     if (!chat.archivedBy) chat.archivedBy = [];
     const index = chat.archivedBy.findIndex((id) => id.toString() === userId.toString());
@@ -2246,8 +2406,8 @@ exports.togglePinChat = async (req, res) => {
       return res.status(200).json({ success: true, isPinned: true });
     }
 
-    const chat = await PrivateChat.findById(chatId);
-    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+    const { chat, error } = await requireParticipant(chatId, userId);
+    if (error) return res.status(error.status).json({ error: error.message });
 
     if (!chat.pinnedBy) chat.pinnedBy = [];
     const index = chat.pinnedBy.findIndex((id) => id.toString() === userId.toString());
@@ -2274,13 +2434,22 @@ exports.togglePinMessage = async (req, res) => {
   try {
     const { chatId } = req.params;
     const { messageId } = req.body;
+    const userId = req.user.userId;
 
     if (!mongoose.Types.ObjectId.isValid(chatId)) {
       return res.status(200).json({ success: true, pinnedMessage: null });
     }
 
-    const chat = await PrivateChat.findById(chatId);
-    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+    const { chat, error } = await requireParticipant(chatId, userId);
+    if (error) return res.status(error.status).json({ error: error.message });
+
+    // A message can only be pinned inside the conversation it belongs to.
+    if (messageId && mongoose.Types.ObjectId.isValid(messageId)) {
+      const target = await Message.findById(messageId).select('chatId');
+      if (!target || target.chatId.toString() !== chatId.toString()) {
+        return res.status(400).json({ error: 'Message is not part of this conversation' });
+      }
+    }
 
     if (chat.pinnedMessage && chat.pinnedMessage.toString() === messageId) {
       chat.pinnedMessage = null;
@@ -2316,6 +2485,7 @@ exports.togglePinMessage = async (req, res) => {
 exports.deleteMessage = async (req, res) => {
   try {
     const { messageId } = req.params;
+    const userId = req.user.userId;
 
     if (!mongoose.Types.ObjectId.isValid(messageId)) {
       return res.status(200).json({ success: true, messageId });
@@ -2325,6 +2495,16 @@ exports.deleteMessage = async (req, res) => {
     if (!msg) return res.status(404).json({ error: 'Message not found' });
 
     const chatId = msg.chatId;
+
+    // Authorization used to be missing here entirely: any SECRET-mode token
+    // could delete any message by id. Mirror editMessage — the caller must be
+    // in the conversation AND be the original sender.
+    const { chat, error } = await requireParticipant(chatId, userId);
+    if (error) return res.status(error.status).json({ error: error.message });
+    if (msg.senderId.toString() !== userId.toString()) {
+      return res.status(403).json({ error: 'Only the sender can delete a message' });
+    }
+
     const mediaIds = [msg.imageMediaId, msg.fileMediaId].filter(Boolean);
     await Message.findByIdAndDelete(messageId);
     // Best-effort: drop the GridFS bytes backing this message's attachment.
@@ -2354,6 +2534,18 @@ exports.deleteMessage = async (req, res) => {
       },
     });
 
+    // Tell the other devices/participant right away instead of waiting for
+    // their next delta sync.
+    sseService.broadcastMessageDeleted(
+      {
+        chatId: chatId.toString(),
+        messageId: messageId.toString(),
+        deletedBy: userId.toString(),
+        deletedAt: new Date().toISOString(),
+      },
+      chat.participants
+    );
+
     res.status(200).json({ success: true, messageId });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -2368,17 +2560,18 @@ exports.setSelfDestructTimer = async (req, res) => {
   try {
     const { chatId } = req.params;
     const { seconds = 0 } = req.body;
+    const userId = req.user.userId;
 
     if (!mongoose.Types.ObjectId.isValid(chatId)) {
       return res.status(200).json({ success: true, selfDestructTimer: Number(seconds) });
     }
 
-    const chat = await PrivateChat.findByIdAndUpdate(
-      chatId,
-      { selfDestructTimer: Number(seconds) },
-      { new: true }
-    );
-    if (!chat) return res.status(404).json({ error: 'Conversation not found' });
+    const { chat, error } = await requireParticipant(chatId, userId);
+    if (error) return res.status(error.status).json({ error: error.message });
+
+    const next = Number(seconds);
+    chat.selfDestructTimer = Number.isFinite(next) && next > 0 ? next : 0;
+    await chat.save();
 
     res.status(200).json({ success: true, selfDestructTimer: chat.selfDestructTimer });
   } catch (error) {

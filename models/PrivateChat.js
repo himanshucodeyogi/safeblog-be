@@ -184,10 +184,45 @@ const PrivateChatSchema = new mongoose.Schema(
     },
     // Sync tombstones so local-first mobile caches stay consistent when
     // messages are deleted or chat history is cleared.
+    //
+    // Legacy: a single global timestamp. It used to be set by ONE user's
+    // "Clear history" tap, which wiped the other participant's local cache
+    // too (see `clearedFor` below). Kept for old documents only — new clears
+    // never write it.
     historyClearedAt: {
       type: Date,
       default: null,
     },
+    // Per-viewer "Clear history". Clearing is delete-for-me: only the caller's
+    // copy is hidden, the other participant keeps the whole conversation.
+    // Each participant has at most one entry; the newest `at` is the viewer's
+    // clear point (messages at or before it are not returned to them).
+    clearedFor: [
+      {
+        _id: false,
+        userId: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+          required: true,
+        },
+        at: { type: Date, default: Date.now },
+      },
+    ],
+    // Per-viewer "Delete chat". The conversation is hidden from the viewer's
+    // list; it is only hard-deleted (messages + chat) once EVERY participant
+    // has deleted it, so one person tapping Delete can never destroy the
+    // other person's history.
+    deletedFor: [
+      {
+        _id: false,
+        userId: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+          required: true,
+        },
+        at: { type: Date, default: Date.now },
+      },
+    ],
     deletedMessages: [
       {
         messageId: { type: String, required: true },

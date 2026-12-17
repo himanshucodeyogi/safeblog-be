@@ -53,7 +53,18 @@ async function testSyncDelta() {
                     lastMessagePreview: 'hi',
                     lastMessageSender: userB,
                     unreadCounts: { [userA]: 1 },
-                    historyClearedAt: new Date('2026-12-03T10:30:00.000Z'),
+                    // Per-viewer clear tombstone (delete-for-me). Only this
+                    // viewer's delta sync should report a cleared chat.
+                    clearedFor: [
+                      {
+                        userId: userA,
+                        at: new Date('2026-12-03T10:30:00.000Z'),
+                      },
+                      {
+                        userId: userB,
+                        at: new Date('2026-12-03T09:15:00.000Z'),
+                      },
+                    ],
                     deletedMessages: [
                       { messageId: 'm_del_1', deletedAt: new Date('2026-12-03T10:45:00.000Z') },
                     ],
@@ -72,6 +83,11 @@ async function testSyncDelta() {
         find: (q) => {
           capturedMsgQuery = q;
           return {
+            // Expired self-destruct purge: Message.find(...).select(...).lean()
+            // One expired row so the purge/delete path actually runs.
+            select: () => ({
+              lean: async () => [{ imageMediaId: null, fileMediaId: null }],
+            }),
             populate: () => ({
               sort: () => ({
                 limit: () => ({
@@ -163,6 +179,8 @@ async function testSendMessageIdempotency() {
           selfDestructTimer: 0,
           save: async () => {},
         }),
+        // The send path updates the conversation with one atomic updateOne.
+        updateOne: async () => ({ matchedCount: 1, modifiedCount: 1 }),
       },
       Message: {
         findOne: ({ clientMessageId }) => ({

@@ -150,7 +150,9 @@ app.post('/api/internal/fanout-message', express.json({ limit: '1mb' }), (req, r
 
 // 404 Handler
 app.use((req, res) => {
-  res.status(404).json({ error: 'Endpoint not found', path: req.originalUrl });
+  // `req.path` (not originalUrl): the query string can carry the SSE token,
+  // and echoing it back puts the session JWT in proxy/response logs.
+  res.status(404).json({ error: 'Endpoint not found', path: req.path });
 });
 
 // Global Error Handler

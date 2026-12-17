@@ -38,7 +38,7 @@ const DUMMY_BLOGS = [
     mood: 'Funny',
     tags: ['funny', 'life', 'food'],
     likesCount: 128,
-    commentsCount: 17,
+    commentsCount: 0,
   },
 
   // — BUSINESS & MONEY 💼🔥 —
@@ -50,7 +50,7 @@ const DUMMY_BLOGS = [
     mood: 'Motivated',
     tags: ['business', 'money', 'freelancing'],
     likesCount: 210,
-    commentsCount: 31,
+    commentsCount: 0,
   },
 
   // — LIFE & MEANING 🌙 —
@@ -62,7 +62,7 @@ const DUMMY_BLOGS = [
     mood: 'Reflective',
     tags: ['life', 'meaning', 'boundaries'],
     likesCount: 312,
-    commentsCount: 41,
+    commentsCount: 0,
   },
 
   // — MOTIVATION —
@@ -74,7 +74,7 @@ const DUMMY_BLOGS = [
     mood: 'Motivated',
     tags: ['motivation', 'discipline', 'habits'],
     likesCount: 256,
-    commentsCount: 28,
+    commentsCount: 0,
   },
 
   // — HAPPY 😄 —
@@ -86,7 +86,7 @@ const DUMMY_BLOGS = [
     mood: 'Happy',
     tags: ['happy', 'kindness', 'life'],
     likesCount: 367,
-    commentsCount: 45,
+    commentsCount: 0,
   },
 
   // — SAD / HEALING —
@@ -98,7 +98,7 @@ const DUMMY_BLOGS = [
     mood: 'Sad',
     tags: ['healing', 'friendship', 'life'],
     likesCount: 245,
-    commentsCount: 33,
+    commentsCount: 0,
   },
 
   // — ANXIOUS —
@@ -110,7 +110,7 @@ const DUMMY_BLOGS = [
     mood: 'Anxious',
     tags: ['anxiety', 'healing', 'mindset'],
     likesCount: 189,
-    commentsCount: 30,
+    commentsCount: 0,
   },
 
   // — CALM 🌿 —
@@ -122,7 +122,7 @@ const DUMMY_BLOGS = [
     mood: 'Calm',
     tags: ['calm', 'slowliving', 'life'],
     likesCount: 205,
-    commentsCount: 21,
+    commentsCount: 0,
   },
 
   // — GRATEFUL 🙏 —
@@ -134,7 +134,7 @@ const DUMMY_BLOGS = [
     mood: 'Grateful',
     tags: ['gratitude', 'kindness', 'life'],
     likesCount: 193,
-    commentsCount: 19,
+    commentsCount: 0,
   },
 
   // — REFLECTIVE ⭐ —
@@ -146,7 +146,7 @@ const DUMMY_BLOGS = [
     mood: 'Reflective',
     tags: ['business', 'mentorship', 'reflection'],
     likesCount: 158,
-    commentsCount: 18,
+    commentsCount: 0,
   },
 ];
 

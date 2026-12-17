@@ -1,6 +1,56 @@
 const jwt = require('jsonwebtoken');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'safeblog_super_secret_jwt_key_development_only';
+const DEV_FALLBACK_SECRET = 'safeblog_super_secret_jwt_key_development_only';
+
+/**
+ * True when the code is running somewhere real (not a local dev shell).
+ * Used to fail closed instead of silently falling back to a secret that is
+ * published in this repository.
+ */
+function isDeployedRuntime() {
+  // Cloudflare Workers: nodejs_compat exposes a `navigator` whose user agent
+  // identifies the runtime, so a Worker deploy is detected even when NODE_ENV
+  // was never set.
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      /Cloudflare-Workers/i.test(String(navigator.userAgent || ''))
+    ) {
+      return true;
+    }
+  } catch (_) {}
+  return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL === '1' ||
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.CF_PAGES === '1'
+  );
+}
+
+/**
+ * Signing secret for every token in the app.
+ *
+ * The old `|| 'safeblog_..._development_only'` fallback meant that a deploy
+ * with a missing JWT_SECRET accepted tokens signed with a public constant —
+ * anyone could mint `{ mode: 'SECRET' }` and read every chat. In a deployed
+ * runtime we now refuse to start instead.
+ */
+function resolveJwtSecret() {
+  const fromEnv = (process.env.JWT_SECRET || '').trim();
+  if (fromEnv) return fromEnv;
+  if (isDeployedRuntime()) {
+    throw new Error(
+      '[auth] JWT_SECRET is not set. Refusing to start in a deployed runtime.'
+    );
+  }
+  console.warn(
+    '[auth] JWT_SECRET is not set — using the insecure development fallback. ' +
+      'Set JWT_SECRET before deploying.'
+  );
+  return DEV_FALLBACK_SECRET;
+}
+
+const JWT_SECRET = resolveJwtSecret();
 
 /**
  * Verifies JWT token from Authorization header or query parameter (for SSE EventSource)
