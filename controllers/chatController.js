@@ -18,6 +18,7 @@ const botService = require('../services/botService');
 const autoReplyService = require('../services/autoReplyService');
 const aiReplyService = require('../services/aiReplyService');
 const pushPolicy = require('../services/pushPolicy');
+const pushTargets = require('../services/pushTargets');
 const accountActivity = require('../services/accountActivity');
 const groupService = require('../services/groupService');
 const privacyService = require('../services/privacyService');
@@ -1498,18 +1499,31 @@ exports.sendMessage = async (req, res) => {
           const recUsers = await User.find({ _id: { $in: pushRecipients } }).select(
             pushPolicy.RECIPIENT_FIELDS
           );
+          const pushable = recUsers.filter((u) =>
+            pushPolicy.wantsPush(u, chat, senderId)
+          );
+          // Telegram-style fan-out: every device the recipient is signed in
+          // on gets its own push (one FCM token per DeviceSession row).
+          const tokensByUser = await pushTargets.tokensByUser(
+            pushable.map((u) => u._id),
+            pushable
+          );
           await Promise.all(
-            recUsers
-              .filter((u) => u.fcmToken && pushPolicy.wantsPush(u, chat, senderId))
-              .map((u) =>
-                fcmService
-                  .sendStealthNotification(u.fcmToken, {
-                    chatId: chat._id,
-                    messageId: message._id,
-                    senderName: senderName || req.user.username || 'Safe User',
-                  })
-                  .catch(() => {})
-              )
+            pushable.map((u) => {
+              const tokens = tokensByUser.get(String(u._id)) || [];
+              return Promise.all(
+                tokens.map((token) =>
+                  fcmService
+                    .sendStealthNotification(token, {
+                      chatId: chat._id,
+                      messageId: message._id,
+                      senderName: senderName || req.user.username || 'Safe User',
+                      toUserId: u._id,
+                    })
+                    .catch(() => {})
+                )
+              );
+            })
           );
         } catch (err) {
           console.error('[FCM push error]:', err.message);
@@ -3012,14 +3026,27 @@ async function expireStaleCalls(userId, req) {
   } catch (_) {}
 }
 
-/** Fire a call push (incoming / cancel) at the callee without blocking the response. */
-function pushCallNotification(req, calleeId, params) {
+/**
+ * Fire a call push (incoming / cancel) at every device of [userId] without
+ * blocking the response. Multi-device: all signed-in phones ring, exactly like
+ * Telegram, and a cancel (answered/declined/cancelled elsewhere) reaches all
+ * of them.
+ */
+function pushCallNotification(req, userId, params) {
   const task = (async () => {
     try {
-      const u = await User.findById(calleeId).select('fcmToken').lean();
-      if (u && u.fcmToken) {
-        await fcmService.sendCallNotification(u.fcmToken, params);
-      }
+      const u = await User.findById(userId).select('fcmToken').lean();
+      const tokens = await pushTargets.tokensForUser(userId, u);
+      await Promise.all(
+        tokens.map((token) =>
+          fcmService
+            .sendCallNotification(token, {
+              ...params,
+              toUserId: userId,
+            })
+            .catch(() => {})
+        )
+      );
     } catch (err) {
       console.error('[ChatController.callPush] Error:', err.message);
     }
@@ -3127,6 +3154,9 @@ exports.updateCallStatus = async (req, res) => {
     const userId = req.user.userId;
     const { callId } = req.params;
     const { status, durationSeconds } = req.body || {};
+    // Which of the account's devices made this change. Its other devices use
+    // it to ignore the echoed status update and stop ringing instead.
+    const actingDeviceId = String(req.body?.deviceId || '').trim().slice(0, 128);
     if (!mongoose.Types.ObjectId.isValid(callId)) {
       return res.status(400).json({ error: 'A valid callId is required' });
     }
@@ -3211,6 +3241,7 @@ exports.updateCallStatus = async (req, res) => {
           payload: {
             status: call.status,
             durationSeconds: call.durationSeconds || 0,
+            byDeviceId: actingDeviceId,
           },
         });
       } catch (err) {
@@ -3222,6 +3253,39 @@ exports.updateCallStatus = async (req, res) => {
           kind: 'call_cancel',
           callId: call._id,
           callType: call.type,
+          byDeviceId: actingDeviceId,
+        });
+      }
+      // The receiver picked up / declined on one phone. Its other signed-in
+      // phones are still ringing: tell them and clear their call notification.
+      if (
+        wasRinging &&
+        isCallee &&
+        ['accepted', 'declined', 'missed'].includes(call.status)
+      ) {
+        try {
+          await callService.pushSignal({
+            callId: call._id,
+            fromUserId: userId,
+            toUserId: userId,
+            kind: 'status',
+            payload: {
+              status: call.status,
+              durationSeconds: call.durationSeconds || 0,
+              byDeviceId: actingDeviceId,
+            },
+          });
+        } catch (err) {
+          console.error(
+            '[ChatController.updateCallStatus] self signal failed:',
+            err.message
+          );
+        }
+        pushCallNotification(req, userId, {
+          kind: 'call_cancel',
+          callId: call._id,
+          callType: call.type,
+          byDeviceId: actingDeviceId,
         });
       }
     }

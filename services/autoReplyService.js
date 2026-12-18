@@ -118,15 +118,22 @@ async function maybeAutoReply({ chat, senderId, incomingMessage }) {
 
     // Notify the original sender that the away reply arrived.
     try {
-      const sender = await User.findById(senderId).select('fcmToken');
-      if (sender && sender.fcmToken) {
-        await fcmService.sendStealthNotification(sender.fcmToken, {
-          chatId: chat._id,
-          messageId: reply._id,
-          senderName:
-            recipient.displayName || recipient.username || 'Safe User',
-        });
-      }
+      const pushTargets = require('./pushTargets');
+      const sender = await User.findById(senderId).select('fcmToken').lean();
+      const tokens = await pushTargets.tokensForUser(senderId, sender);
+      await Promise.all(
+        tokens.map((token) =>
+          fcmService
+            .sendStealthNotification(token, {
+              chatId: chat._id,
+              messageId: reply._id,
+              senderName:
+                recipient.displayName || recipient.username || 'Safe User',
+              toUserId: senderId,
+            })
+            .catch(() => {})
+        )
+      );
     } catch (err) {
       console.error('[AutoReply] FCM error:', err.message);
     }

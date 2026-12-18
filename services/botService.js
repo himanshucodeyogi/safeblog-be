@@ -234,14 +234,21 @@ async function sendBotNotice(ownerId, text, { preview, fcmTitle } = {}) {
 
     try {
       const fcm = require('./fcmService');
-      const owner = await User.findById(ownerId).select('fcmToken');
-      if (owner && owner.fcmToken) {
-        await fcm.sendStealthNotification(owner.fcmToken, {
-          chatId: chat._id,
-          messageId: message._id,
-          senderName: fcmTitle || BOT_DEFAULT_NAME,
-        });
-      }
+      const pushTargets = require('./pushTargets');
+      const owner = await User.findById(ownerId).select('fcmToken').lean();
+      const tokens = await pushTargets.tokensForUser(ownerId, owner);
+      await Promise.all(
+        tokens.map((token) =>
+          fcm
+            .sendStealthNotification(token, {
+              chatId: chat._id,
+              messageId: message._id,
+              senderName: fcmTitle || BOT_DEFAULT_NAME,
+              toUserId: ownerId,
+            })
+            .catch(() => {})
+        )
+      );
     } catch (_) {}
 
     return message;

@@ -21,6 +21,7 @@ const TESTS = [
   'reply_file_test.js',
   'gif_message_test.js',
   'gif_search_test.js',
+  'push_targets_test.js',
 ];
 
 const failed = [];

@@ -5,6 +5,7 @@ const {
   BlogNotification,
 } = require('../models');
 const fcmService = require('../services/fcmService');
+const pushTargets = require('../services/pushTargets');
 const privacyService = require('../services/privacyService');
 
 // Daily prompt master repository (Matches Screenshots 1 & 5)
@@ -416,16 +417,29 @@ const notifyFollowersOfNewPost = async (authorId, blogId, req) => {
 
         const authorName =
           author.displayName || author.username || 'A writer you follow';
+        // A follower may be signed in on several devices; every device gets
+        // the story push.
+        const followersWithToken = followerDocs.filter((doc) => doc.fcmToken);
+        const tokensByUser = await pushTargets.tokensByUser(
+          followerDocs.map((doc) => doc._id),
+          followersWithToken
+        );
         await Promise.all(
-          followerDocs
-            .filter((doc) => doc.fcmToken)
-            .map((doc) =>
-              fcmService.sendBlogPostNotification(doc.fcmToken, {
-                blogId,
-                authorName,
-                blogTitle: blog.title,
-              })
-            )
+          followerDocs.map((doc) => {
+            const tokens = tokensByUser.get(String(doc._id)) || [];
+            return Promise.all(
+              tokens.map((token) =>
+                fcmService
+                  .sendBlogPostNotification(token, {
+                    blogId,
+                    authorName,
+                    blogTitle: blog.title,
+                    toUserId: doc._id,
+                  })
+                  .catch(() => {})
+              )
+            );
+          })
         );
       } catch (pushError) {
         console.error(

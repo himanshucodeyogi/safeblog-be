@@ -236,6 +236,7 @@ auth.get('/google-debug', handler(authController.googleDebug));
 
 auth.get('/me', middleware(authenticateToken), handler(authController.getMe));
 auth.post('/fcm-token', middleware(authenticateToken), handler(authController.updateFcmToken));
+auth.delete('/fcm-token', middleware(authenticateToken), handler(authController.clearFcmToken));
 auth.put(
   '/pins',
   middleware(authenticateToken),

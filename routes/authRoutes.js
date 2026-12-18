@@ -13,6 +13,7 @@ router.get('/google-debug', authController.googleDebug);
 // Authenticated Endpoints
 router.get('/me', authenticateToken, authController.getMe);
 router.post('/fcm-token', authenticateToken, authController.updateFcmToken);
+router.delete('/fcm-token', authenticateToken, authController.clearFcmToken);
 router.put('/pins', authenticateToken, requireMode('SECRET'), authController.updatePins);
 router.delete('/account', authenticateToken, requireMode('SECRET'), authController.deleteAccount);
 

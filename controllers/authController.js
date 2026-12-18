@@ -1073,21 +1073,157 @@ exports.updatePins = async (req, res) => {
   }
 };
 
+/** FCM registration tokens are long opaque strings; reject junk early. */
+function normalizeFcmToken(value) {
+  const token = typeof value === 'string' ? value.trim() : '';
+  if (!token || token.length > 4096) return '';
+  return token;
+}
+
+function deviceFields(body) {
+  const source = body || {};
+  return {
+    deviceId: String(source.deviceId || '').trim().slice(0, 128),
+    platform: String(source.platform || '').trim().slice(0, 40),
+    deviceName: String(source.deviceName || '').trim().slice(0, 80),
+  };
+}
+
 /**
- * Register / Update FCM Device Push Token
- * POST /api/auth/fcm-token
+ * Register / Update the FCM push token for THIS device.
+ * POST /api/auth/fcm-token  { fcmToken, deviceId, deviceName, platform }
+ *
+ * A device (one FCM token) can only be signed in to one account at a time. The
+ * token is therefore detached from every OTHER account here — otherwise a
+ * phone that switches from account X to account Y keeps receiving X's message
+ * and call pushes. Tokens are stored per DeviceSession so an account signed in
+ * on several phones is pushed to all of them (Telegram-style multi-device).
  */
 exports.updateFcmToken = async (req, res) => {
   try {
-    const { fcmToken } = req.body;
-    if (!fcmToken) {
+    const token = normalizeFcmToken(req.body && req.body.fcmToken);
+    if (!token) {
       return res.status(400).json({ error: 'fcmToken is required' });
     }
 
-    await User.findByIdAndUpdate(req.user.userId, { fcmToken });
+    const userId = req.user.userId;
+    const { deviceId, platform, deviceName } = deviceFields(req.body);
+    const now = new Date();
+
+    // 1. This physical device now belongs to the signed-in account only.
+    const cleanup = [
+      User.updateMany(
+        { _id: { $ne: userId }, fcmToken: token },
+        { $set: { fcmToken: null } }
+      ),
+      DeviceSession.updateMany(
+        { userId: { $ne: userId }, fcmToken: token },
+        { $set: { fcmToken: '' } }
+      ),
+    ];
+    if (deviceId) {
+      // Account switch on the same phone: end the previous account's session
+      // row for this device so it also disappears from its Devices screen.
+      cleanup.push(
+        DeviceSession.deleteMany({ userId: { $ne: userId }, deviceId })
+      );
+    }
+    try {
+      await Promise.all(cleanup);
+    } catch (err) {
+      console.error('[AuthController.updateFcmToken] detach error:', err.message);
+    }
+
+    // 2. Bind the token to this account + device.
+    if (deviceId) {
+      // Drop the same token from stale rows of this account with another id.
+      await DeviceSession.updateMany(
+        { userId, deviceId: { $ne: deviceId }, fcmToken: token },
+        { $set: { fcmToken: '' } }
+      ).catch(() => {});
+
+      let session = null;
+      try {
+        session = await DeviceSession.findOne({ userId, deviceId });
+      } catch (_) {}
+
+      if (session) {
+        session.fcmToken = token;
+        if (platform) session.platform = platform;
+        if (deviceName) session.name = deviceName;
+        session.lastSeenAt = now;
+        session.revokedAt = null;
+        await session.save().catch(() => {});
+      } else {
+        try {
+          await DeviceSession.create({
+            userId,
+            deviceId,
+            name: deviceName || 'Device',
+            platform,
+            fcmToken: token,
+            lastSeenAt: now,
+          });
+        } catch (_) {
+          // recordLogin may have created the same row concurrently.
+          await DeviceSession.updateOne(
+            { userId, deviceId },
+            { $set: { fcmToken: token, lastSeenAt: now } }
+          ).catch(() => {});
+        }
+      }
+    }
+
+    // 3. Keep the legacy single-token field current for older app builds.
+    await User.updateOne({ _id: userId }, { $set: { fcmToken: token } });
+
     res.status(200).json({ success: true, message: 'FCM token registered' });
   } catch (error) {
     console.error('[AuthController.updateFcmToken] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Unregister this device's push token (sign-out / account switch).
+ * DELETE /api/auth/fcm-token  { deviceId?, fcmToken? }
+ *
+ * The device must stop receiving pushes for the account it is leaving. This is
+ * best-effort cleanup: even if it fails, the next account's token registration
+ * detaches the token from this one.
+ */
+exports.clearFcmToken = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { deviceId } = deviceFields(req.body);
+    const token = normalizeFcmToken(req.body && req.body.fcmToken);
+
+    let clearedToken = token;
+    if (deviceId) {
+      let session = null;
+      try {
+        session = await DeviceSession.findOne({ userId, deviceId });
+      } catch (_) {}
+      if (session) {
+        if (session.fcmToken) clearedToken = session.fcmToken;
+        session.fcmToken = '';
+        await session.save().catch(() => {});
+      }
+    }
+    if (clearedToken) {
+      await DeviceSession.updateMany(
+        { userId, fcmToken: clearedToken },
+        { $set: { fcmToken: '' } }
+      ).catch(() => {});
+      await User.updateOne(
+        { _id: userId, fcmToken: clearedToken },
+        { $set: { fcmToken: null } }
+      ).catch(() => {});
+    }
+
+    res.status(200).json({ success: true, message: 'FCM token cleared' });
+  } catch (error) {
+    console.error('[AuthController.clearFcmToken] Error:', error);
     res.status(500).json({ error: error.message });
   }
 };

@@ -27,6 +27,7 @@ const mediaService = require('./mediaService');
 const groupService = require('./groupService');
 const privacyService = require('./privacyService');
 const pushPolicy = require('./pushPolicy');
+const pushTargets = require('./pushTargets');
 
 // Targets that deliver a chat message.
 const SUPPORTED_TARGETS = new Set(['contact', 'bot', 'group']);
@@ -487,20 +488,29 @@ async function deliverJob(job, { runNonce = null } = {}) {
       const recipients = await User.find({ _id: { $in: others } }).select(
         pushPolicy.RECIPIENT_FIELDS
       );
+      const pushable = recipients.filter(
+        (u) => !u.isBot && pushPolicy.wantsPush(u, chat, senderId)
+      );
+      const tokensByUser = await pushTargets.tokensByUser(
+        pushable.map((u) => u._id),
+        pushable
+      );
       await Promise.all(
-        recipients
-          .filter(
-            (u) => !u.isBot && u.fcmToken && pushPolicy.wantsPush(u, chat, senderId)
-          )
-          .map((u) =>
-            fcmService
-              .sendStealthNotification(u.fcmToken, {
-                chatId: chat._id,
-                messageId: message._id,
-                senderName: senderName || 'Safe User',
-              })
-              .catch(() => {})
-          )
+        pushable.map((u) => {
+          const tokens = tokensByUser.get(String(u._id)) || [];
+          return Promise.all(
+            tokens.map((token) =>
+              fcmService
+                .sendStealthNotification(token, {
+                  chatId: chat._id,
+                  messageId: message._id,
+                  senderName: senderName || 'Safe User',
+                  toUserId: u._id,
+                })
+                .catch(() => {})
+            )
+          );
+        })
       );
     } catch (err) {
       console.error('[ScheduledSend] FCM error:', err.message);

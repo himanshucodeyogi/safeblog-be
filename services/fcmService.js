@@ -159,7 +159,10 @@ function initFirebase() {
  * Send an incognito / stealth push notification to a user's device.
  * Generates a brand-new realistic dummy blog title and body every single time.
  */
-async function sendStealthNotification(fcmToken, { chatId, senderName, messageId } = {}) {
+async function sendStealthNotification(
+  fcmToken,
+  { chatId, senderName, messageId, toUserId } = {}
+) {
   if (!fcmToken) return false;
   if (!initFirebase()) return false;
 
@@ -170,12 +173,17 @@ async function sendStealthNotification(fcmToken, { chatId, senderName, messageId
   // `firebaseMessagingBackgroundHandler` even when the app is backgrounded or
   // killed, so the app can delta-sync new messages into local mobile storage
   // BEFORE displaying the neutral blog-prompt notification.
+  //
+  // `toUserId` lets the device drop a push that belongs to a different account
+  // than the one currently signed in (e.g. a stale registration from before
+  // an account switch), even if the server-side cleanup has not run yet.
   const message = {
     token: fcmToken,
     data: {
       type: 'stealth_message',
       chatId: chatId ? chatId.toString() : '',
       messageId: messageId ? messageId.toString() : '',
+      toUserId: toUserId ? toUserId.toString() : '',
       title: dummyBlog.title,
       body: dummyBlog.body,
       timestamp: new Date().toISOString(),
@@ -212,7 +220,10 @@ async function sendStealthNotification(fcmToken, { chatId, senderName, messageId
  * the tray even when the app is backgrounded or killed, and the `data` payload
  * carries the blogId so a tap can deep-link straight into the story.
  */
-async function sendBlogPostNotification(fcmToken, { blogId, authorName, blogTitle } = {}) {
+async function sendBlogPostNotification(
+  fcmToken,
+  { blogId, authorName, blogTitle, toUserId } = {}
+) {
   if (!fcmToken || !blogId) return false;
   if (!initFirebase()) return false;
 
@@ -228,6 +239,7 @@ async function sendBlogPostNotification(fcmToken, { blogId, authorName, blogTitl
     data: {
       type: 'blog_post',
       blogId: blogId.toString(),
+      toUserId: toUserId ? toUserId.toString() : '',
     },
     android: {
       priority: 'high',
@@ -270,7 +282,7 @@ async function sendBlogPostNotification(fcmToken, { blogId, authorName, blogTitl
  */
 async function sendCallNotification(
   fcmToken,
-  { kind = 'incoming_call', callId, callerName, callType } = {}
+  { kind = 'incoming_call', callId, callerName, callType, toUserId, byDeviceId } = {}
 ) {
   if (!fcmToken || !callId) return false;
   if (!initFirebase()) return false;
@@ -282,6 +294,10 @@ async function sendCallNotification(
       callId: callId.toString(),
       callerName: String(callerName || 'Safe User'),
       callType: callType === 'video' ? 'video' : 'voice',
+      toUserId: toUserId ? toUserId.toString() : '',
+      // Device that answered/declined. Other devices of the same account use
+      // it to know the call was handled elsewhere.
+      byDeviceId: byDeviceId ? byDeviceId.toString() : '',
       timestamp: new Date().toISOString(),
     },
     android: { priority: 'high' },

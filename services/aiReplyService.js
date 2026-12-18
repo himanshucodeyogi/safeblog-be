@@ -146,14 +146,21 @@ async function maybeAIReply({ chat, senderId, incomingMessage }) {
     } catch (_) {}
 
     try {
-      const ownerDoc = await User.findById(ownerId).select('fcmToken');
-      if (ownerDoc && ownerDoc.fcmToken) {
-        await fcmService.sendStealthNotification(ownerDoc.fcmToken, {
-          chatId: chat._id,
-          messageId: reply._id,
-          senderName: botName,
-        });
-      }
+      const pushTargets = require('./pushTargets');
+      const ownerDoc = await User.findById(ownerId).select('fcmToken').lean();
+      const tokens = await pushTargets.tokensForUser(ownerId, ownerDoc);
+      await Promise.all(
+        tokens.map((token) =>
+          fcmService
+            .sendStealthNotification(token, {
+              chatId: chat._id,
+              messageId: reply._id,
+              senderName: botName,
+              toUserId: ownerId,
+            })
+            .catch(() => {})
+        )
+      );
     } catch (err) {
       console.error('[AIReply] FCM error:', err.message);
     }

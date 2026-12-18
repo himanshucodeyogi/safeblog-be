@@ -55,6 +55,14 @@ const deviceSessionSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // FCM registration token for THIS device. Telegram-style delivery sends a
+    // message/call push to every device row of the recipient, so signing in on
+    // a second phone no longer replaces the first phone's token.
+    fcmToken: {
+      type: String,
+      default: '',
+      index: true,
+    },
     // Set once this device has signed in with the Safe PIN (and the two-step
     // password, if any). A Blog PIN sign-in never sets it.
     twoStepPassedAt: {
