@@ -199,6 +199,15 @@ exports.updatePrivacy = async (req, res) => {
       presenceService.markUserOffline(req.user.userId).catch(() => {});
     }
 
+    // Privacy audiences changed: push the freshly redacted presence to
+    // contacts now, so a "Last seen & online -> Nobody" switch takes effect
+    // immediately instead of waiting for the next heartbeat/SSE poll.
+    if (hasPrivacyPatch) {
+      await presenceService
+        .broadcastPresencePrivacyUpdate(req.user.userId)
+        .catch(() => {});
+    }
+
     res.status(200).json({ success: true, privacy: await describeSettings(user) });
   } catch (error) {
     console.error('[PrivacyController.updatePrivacy] Error:', error);

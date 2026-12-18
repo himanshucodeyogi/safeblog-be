@@ -6,6 +6,7 @@ const accountActivity = require('../services/accountActivity');
 const loginGuards = require('../services/loginGuards');
 const mediaService = require('../services/mediaService');
 const deviceSessionService = require('../services/deviceSessionService');
+const accountDeletionService = require('../services/accountDeletionService');
 
 /** Best-effort device-session tracking for new-login alerts. */
 function trackDevice(req, userId) {
@@ -1173,5 +1174,39 @@ exports.requestPinReset = async (req, res) => {
   } catch (error) {
     console.error('[AuthController.requestPinReset] Error:', error);
     res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * Permanently delete the signed-in account and all data it owns.
+ * Requires the current Safe PIN as explicit confirmation. Used by
+ * Settings → Privacy and Security → Delete my account (Google Play data
+ * deletion requirement).
+ */
+exports.deleteAccount = async (req, res) => {
+  try {
+    const { currentSafePin } = req.body || {};
+    if (!isValidPin(currentSafePin)) {
+      return res.status(400).json({ error: 'Current Safe PIN must be exactly 4 digits' });
+    }
+
+    const user = await User.findById(req.user.userId).select('+safePinHash');
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const isMatch = await user.compareSafePin(normalizePin(currentSafePin));
+    if (!isMatch) {
+      return res.status(401).json({ error: 'Current Safe PIN is incorrect' });
+    }
+
+    await accountDeletionService.deleteAccount(req.user.userId);
+    return res.status(200).json({
+      success: true,
+      message: 'Account permanently deleted',
+    });
+  } catch (error) {
+    console.error('[AuthController.deleteAccount] Error:', error);
+    return res.status(500).json({ error: error.message });
   }
 };

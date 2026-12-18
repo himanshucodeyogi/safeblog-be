@@ -167,13 +167,13 @@ function redactContactView(payload, privacy, viewerId, options = {}) {
   }
 
   const showLastSeen = canView(privacy, 'lastSeen', vid, opts);
+  payload.lastSeenHidden = !showLastSeen;
   if (!showLastSeen) {
     payload.lastSeen = null;
     payload.isOnline = false;
     payload.onlineUntil = null;
     payload.onlineTtlMs = 0;
     payload.presenceUpdatedAt = null;
-    payload.lastSeenHidden = true;
   }
 
   redactProfileFields(payload, privacy, vid, opts);
@@ -213,7 +213,9 @@ function redactProfileFields(payload, privacy, viewerId, options = {}) {
 /** Redact a presence payload (getMessages / SSE) using the owner's privacy. */
 function redactPresence(payload, privacy, viewerId, options = {}) {
   if (!payload) return payload;
-  if (canView(privacy, 'lastSeen', viewerId, options)) return payload;
+  if (canView(privacy, 'lastSeen', viewerId, options)) {
+    return { ...payload, lastSeenHidden: false };
+  }
   return {
     ...payload,
     isOnline: false,

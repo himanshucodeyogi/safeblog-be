@@ -12,6 +12,7 @@ const MessageTemplate = require('./MessageTemplate');
 const DeviceSession = require('./DeviceSession');
 const CallLog = require('./CallLog');
 const CallSignal = require('./CallSignal');
+const AbuseReport = require('./AbuseReport');
 
 module.exports = {
   User,
@@ -42,4 +43,6 @@ module.exports = {
   CallLogs: CallLog,
   CallSignal,
   CallSignals: CallSignal,
+  AbuseReport,
+  AbuseReports: AbuseReport,
 };

@@ -7,9 +7,11 @@ const authRoutes = require('../routes/authRoutes');
 const blogRoutes = require('../routes/blogRoutes');
 const blogController = require('../controllers/blogController');
 const chatRoutes = require('../routes/chatRoutes');
+const reportRoutes = require('../routes/reportRoutes');
 const mediaController = require('../controllers/mediaController');
 const jobController = require('../controllers/jobController');
 const sseService = require('../services/sseService');
+const legalPages = require('../services/legalPages');
 
 const app = express();
 
@@ -63,6 +65,16 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Public legal pages (required for Google Play listing: privacy policy URL,
+// account deletion URL and terms of use). Hosted here so no extra site is needed.
+const sendLegalPage = (builder) => (req, res) => {
+  res.set('Cache-Control', 'public, max-age=3600');
+  res.status(200).type('html').send(builder());
+};
+app.get(['/privacy', '/privacy-policy'], sendLegalPage(legalPages.privacyPolicyHtml));
+app.get(['/account-deletion', '/delete-account'], sendLegalPage(legalPages.accountDeletionHtml));
+app.get('/terms', sendLegalPage(legalPages.termsHtml));
+
 // Direct alias for backward-compatible Phase 1 daily prompt
 app.get('/api/blogs/prompts/today', blogController.getLegacyTodayPrompt);
 
@@ -99,6 +111,7 @@ app.get('/u/:username', async (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/blogs', blogRoutes);
 app.use('/api/chat', chatRoutes);
+app.use('/api/reports', reportRoutes);
 
 // GridFS media bytes. Access is granted by a signed token in the `t` query
 // parameter (see services/mediaService.js) rather than the Authorization

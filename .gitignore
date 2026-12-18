@@ -11,6 +11,9 @@ yarn-error.log*
 *.jpg
 *.jpeg
 *.apk
+# Keep generated Play Store assets in version control
+!playstore/assets/*.png
+!playstore/assets/screenshots/*.png
 *firebase-service-account*.json
 config/firebase-service-account.json
 vercel-env-*.txt

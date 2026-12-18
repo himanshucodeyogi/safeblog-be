@@ -27,7 +27,9 @@ const broadcastController = require('../controllers/broadcastController');
 const groupController = require('../controllers/groupController');
 const aiController = require('../controllers/aiController');
 const privacyController = require('../controllers/privacyController');
+const reportController = require('../controllers/reportController');
 const sseService = require('../services/sseService');
+const legalPages = require('../services/legalPages');
 const { appVersion } = require('../services/appVersion');
 const {
   authenticateToken,
@@ -75,6 +77,18 @@ app.get('/api/health', async (c) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// Public legal pages (Google Play privacy policy / account deletion / terms)
+const sendLegalPage = (builder) => (c) =>
+  c.body(builder(), 200, {
+    'Content-Type': 'text/html; charset=UTF-8',
+    'Cache-Control': 'public, max-age=3600',
+  });
+app.get('/privacy', sendLegalPage(legalPages.privacyPolicyHtml));
+app.get('/privacy-policy', sendLegalPage(legalPages.privacyPolicyHtml));
+app.get('/account-deletion', sendLegalPage(legalPages.accountDeletionHtml));
+app.get('/delete-account', sendLegalPage(legalPages.accountDeletionHtml));
+app.get('/terms', sendLegalPage(legalPages.termsHtml));
 
 // Direct alias for backward-compatible Phase 1 daily prompt
 app.get('/api/blogs/prompts/today', handler(blogController.getLegacyTodayPrompt));
@@ -178,6 +192,12 @@ auth.put(
   middleware(authenticateToken),
   middleware(requireMode('SECRET')),
   handler(authController.updatePins)
+);
+auth.delete(
+  '/account',
+  middleware(authenticateToken),
+  middleware(requireMode('SECRET')),
+  handler(authController.deleteAccount)
 );
 
 // Telegram-style profile customization (own profile)
@@ -344,6 +364,12 @@ chat.post('/groups/:groupId/leave', handler(groupController.leaveGroup));
 
 // NOTE: GET /stream is handled natively in worker.js (long-lived SSE).
 app.route('/api/chat', chat);
+
+// ---------------------------------------------------------------- reports
+// Abuse / objectionable content reports (Google Play UGC policy).
+const reports = new Hono();
+reports.post('/', middleware(authenticateToken), handler(reportController.createReport));
+app.route('/api/reports', reports);
 
 // ---------------------------------------------------------------- fallbacks
 app.notFound((c) => c.json({ error: 'Endpoint not found', path: c.req.path }, 404));

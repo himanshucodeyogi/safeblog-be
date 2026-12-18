@@ -68,6 +68,7 @@ function buildPresencePayload(userId, presence, nowMs = Date.now()) {
     lastSeen: presence?.lastSeen ? new Date(presence.lastSeen).toISOString() : null,
     onlineUntil: onlineUntil ? onlineUntil.toISOString() : null,
     onlineTtlMs,
+    lastSeenHidden: false,
     timestamp: new Date(nowMs).toISOString(),
   };
 }
@@ -109,6 +110,43 @@ function hiddenPresenceRecipients(privacy, contactIds) {
   return contactIds.filter(
     (cid) => !privacyService.canView(privacy, 'lastSeen', cid, { isContact: true })
   );
+}
+
+/**
+ * Push the current presence snapshot to all contacts after the owner changes
+ * a privacy audience (e.g. Last seen & online -> Nobody). Recipients whose
+ * access was revoked get an offline/null payload with `lastSeenHidden`, and
+ * recipients whose access was restored get the real presence again.
+ */
+async function broadcastPresencePrivacyUpdate(userId) {
+  if (!User || typeof User.findById !== 'function') return;
+  let user = null;
+  try {
+    const q = User.findById(userId);
+    const selected =
+      typeof q.select === 'function'
+        ? q.select(
+            'isOnline lastActiveDate onlineUntil presenceUpdatedAt ghostMode privacy'
+          )
+        : q;
+    user = await runQuery(selected);
+  } catch (_) {
+    user = null;
+  }
+  if (!user) return;
+
+  const contactIds = await getContactParticipantIds(userId);
+  if (contactIds.length === 0) return;
+
+  const nowMs = Date.now();
+  const presence = computeUserPresence(user, nowMs);
+  if (user.ghostMode === true) {
+    presence.isOnline = false;
+    presence.onlineUntil = null;
+  }
+  const payload = buildPresencePayload(userId, presence, nowMs);
+  payload.hiddenFor = hiddenPresenceRecipients(user.privacy, contactIds);
+  sseService.broadcastPresence(payload, contactIds);
 }
 
 async function clearUserTypingIndicators(userId) {
@@ -478,6 +516,7 @@ module.exports = {
   computeUserPresence,
   buildPresencePayload,
   getContactParticipantIds,
+  broadcastPresencePrivacyUpdate,
   clearUserTypingIndicators,
   markUserOnline,
   refreshSseConnection,
