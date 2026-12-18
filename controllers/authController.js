@@ -1174,8 +1174,19 @@ exports.updateFcmToken = async (req, res) => {
       }
     }
 
-    // 3. Keep the legacy single-token field current for older app builds.
-    await User.updateOne({ _id: userId }, { $set: { fcmToken: token } });
+    // 3. `User.fcmToken` belongs to legacy app builds that register a token
+    // WITHOUT a deviceId. A device-aware client must not overwrite it,
+    // otherwise an old app signed in on another phone loses its notifications
+    // whenever this account signs in elsewhere. When the value happens to be
+    // this same device's token, clear the duplicate instead.
+    if (deviceId) {
+      await User.updateOne(
+        { _id: userId, fcmToken: token },
+        { $set: { fcmToken: null } }
+      ).catch(() => {});
+    } else {
+      await User.updateOne({ _id: userId }, { $set: { fcmToken: token } });
+    }
 
     res.status(200).json({ success: true, message: 'FCM token registered' });
   } catch (error) {
