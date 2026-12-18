@@ -165,11 +165,11 @@ async function sendStealthNotification(fcmToken, { chatId, senderName, messageId
 
   const dummyBlog = getRandomGhostPrompt();
 
-  // 100% Incognito Data-Only FCM payload:
+  // Data-only FCM payload (no visible message preview):
   // Omitting the top-level `notification` block ensures Android ALWAYS wakes
   // `firebaseMessagingBackgroundHandler` even when the app is backgrounded or
   // killed, so the app can delta-sync new messages into local mobile storage
-  // BEFORE displaying the disguised blog prompt notification.
+  // BEFORE displaying the neutral blog-prompt notification.
   const message = {
     token: fcmToken,
     data: {

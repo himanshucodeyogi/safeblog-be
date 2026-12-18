@@ -285,7 +285,9 @@ async function readUntil(reader, predicate, timeoutMs = 2500) {
   // 1. User Y opens SSE stream for chat with User X
   const tokenY = jwt.sign({ userId: userY, mode: 'SECRET' }, JWT_SECRET);
   const resY = await handleChatStream(
-    new Request(`https://example.test/api/chat/stream?chatId=${chatId}&token=${tokenY}`)
+    new Request(`https://example.test/api/chat/stream?chatId=${chatId}`, {
+      headers: { Authorization: `Bearer ${tokenY}` },
+    })
   );
   assert.strictEqual(resY.status, 200);
   const readerY = resY.body.getReader();

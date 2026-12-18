@@ -27,7 +27,7 @@ router.patch('/presence/offline', chatController.offlinePresence);
 // Secret interface enforcement for private messages and conversation contents
 router.use(requireMode('SECRET'));
 
-// SSE Real-Time Stream (Supports ?token= in query string or Bearer token)
+// SSE Real-Time Stream (Authorization: Bearer header only)
 router.get('/stream', chatController.streamChatSSE);
 
 // Thor Bot — per-account assistant profile & settings

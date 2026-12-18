@@ -86,7 +86,11 @@ export { SafeBlogDO };
 // v31 = fresh instance after a v30 deploy that started before those routes were
 //       in the bundle (the pinned v30 instance kept serving the old Hono app).
 // v32 = legal pages contact email updated to himanshuapps.dev@gmail.com.
-const DO_INSTANCE_NAME = 'safeblog-app-v32';
+// v33 = abuse hardening: global + per-route rate limits, per-route JSON body
+//       caps, CORS origin allowlist, SSE auth via Authorization header only,
+//       journal export (GET /api/blogs/export) and the PIN vault key chain
+//       (CONSOLE_PIN_KEY with JWT_SECRET fallback during rotation).
+const DO_INSTANCE_NAME = 'safeblog-app-v33';
 
 export default {
   async fetch(request, env) {

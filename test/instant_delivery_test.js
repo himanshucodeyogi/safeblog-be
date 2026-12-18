@@ -59,7 +59,8 @@ async function testSseInstantPushAndCleanup() {
   const { handleChatStream } = require('../api/sse-handler');
   const tokenB = jwt.sign({ userId: userB, mode: 'SECRET' }, JWT_SECRET);
   const req = new Request(
-    `https://example.test/api/chat/stream?chatId=${chatId}&token=${tokenB}`
+    `https://example.test/api/chat/stream?chatId=${chatId}`,
+    { headers: { Authorization: `Bearer ${tokenB}` } }
   );
 
   const beforeListeners = sseService.listenerCount('new_message');
@@ -178,6 +179,10 @@ async function testNonBlockingFcmInSendMessage() {
         findById: () => ({
           select: async () => ({ _id: userB, fcmToken: 'fake_fcm_token' }),
         }),
+        // Push recipients are loaded with a single User.find().select().
+        find: () => ({
+          select: async () => [{ _id: userB, fcmToken: 'fake_fcm_token' }],
+        }),
       },
     },
   };
@@ -211,7 +216,11 @@ async function testNonBlockingFcmInSendMessage() {
   assert.strictEqual(statusCode, 201);
   assert.strictEqual(jsonBody.success, true);
   assert(elapsed < 150, `sendMessage blocked on FCM (${elapsed}ms)`);
-  assert.strictEqual(waitUntilPromises.length, 1, 'FCM task should be passed to waitUntil');
+  assert.strictEqual(
+    waitUntilPromises.length,
+    2,
+    'fanout + FCM tasks should be passed to waitUntil'
+  );
   assert.strictEqual(fcmFinished, false, 'HTTP 201 should return before slow FCM finishes');
 
   await Promise.all(waitUntilPromises);

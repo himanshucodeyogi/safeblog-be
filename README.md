@@ -1,28 +1,37 @@
-# Safe Blog - Stealth Dual-Interface Mobile & Backend
+# Safe Blog
 
-Safe Blog is a 100% incognito messaging application cloaked as a premium, minimalist journaling and blogging app. A dual-PIN gatekeeper routes users to either:
-1. **Decoy Safe Blog:** Calming, aesthetic journaling app with warm gold/orange accents, Serif typography, daily prompts, and mood tracking (Screenshots 1–10).
-2. **Private Chat:** Utilitarian, end-to-end encrypted Telegram-style messaging interface with real-time SSE stream, read receipts, reactions, and disguised ghost notifications (Screenshots 11–14).
+Safe Blog is a journaling app with a built-in private chat, backed by a Node.js / MongoDB API that runs on both Vercel (Express) and Cloudflare Workers (Hono inside a Durable Object).
+
+The Flutter app opens with a 4-digit PIN pad and uses two different PINs to route to two separate spaces:
+
+1. **Journal:** daily prompts, mood tracking, drafts, calendar, public stories, comments, follows and notifications.
+2. **Private Chat:** real-time messaging (SSE), replies, reactions, read receipts, attachments, groups, calls, status updates and an optional assistant bot.
 
 ---
 
 ## Architecture & Tech Stack
 
-### Frontend (Flutter)
-- **Framework:** Flutter 3.47+ / Dart 3.13+
-- **State Management:** Riverpod 3.5 (`Notifier`, `NotifierProvider`)
-- **Typography:** `google_fonts` (Playfair Display for editorial Serif titles, Inter for body text)
-- **Local Storage:** `flutter_secure_storage` for PINs, JWT token, and session caching; `shared_preferences` for theme settings
-- **Real-Time Streaming:** Custom Server-Sent Events (SSE) Client over streaming HTTP (zero third-party dependencies)
-- **Dual Themes:** Dynamic switching between Decoy Blog (Light/Dark warm amber) and Secret Chat (Telegram Cerulean Blue / Slate)
+### Mobile app (`mobile/`, Flutter)
+- **Framework:** Flutter / Dart
+- **State:** Riverpod
+- **Storage:** `flutter_secure_storage` for session tokens, `shared_preferences` for theme settings
+- **Real-time:** Server-Sent Events client over streaming HTTP (`Authorization: Bearer <jwt>` header, no query-string tokens)
+- **Theming:** separate light/dark themes for the journal and the chat area
 
-### Backend (Node.js on Vercel)
-- **Runtime:** Node.js (v20+)
-- **Server:** Express.js optimized for Vercel Serverless Functions
-- **Database:** MongoDB via Mongoose with connection pooling and serverless reuse
-- **Authentication:** Custom JWT with Dual-PIN gatekeeper + Google OAuth 2.0 (`google-auth-library`)
-- **Real-Time Engine:** Server-Sent Events (SSE) via `/api/chat/stream`
-- **Ghost Notifications:** Background polling endpoint `/api/chat/poll` designed for Flutter `workmanager`
+### Backend (Node.js)
+- **Express entry point:** `api/index.js` (Vercel serverless function, `vercel.json` rewrites all paths to it)
+- **Cloudflare Worker entry point:** `api/worker.js` → `SafeBlogDO` Durable Object (`api/app-do.js`) → Hono app (`api/hono-app.js`) with a small Express compatibility layer (`api/express-compat.js`) and native SSE handler (`api/sse-handler.js`)
+- **Database:** MongoDB via Mongoose (cached connection pooling)
+- **Auth:** JWT with Dual-PIN accounts, Google OAuth, PIN recovery and two-step protection
+- **Media:** MongoDB GridFS, served through `GET /api/media/:id` (attachments up to 25 MB)
+- **Push:** Firebase Cloud Messaging (data-only, neutral notification text)
+- **Scheduler:** Cloudflare Cron Trigger / Vercel Cron → `POST /api/jobs/run-due`
+
+Every middleware and route change must be made in both the Express app and the Hono app so the two deployments stay in parity.
+
+### Console (`console/`, Astro)
+- Web console for account/moderation support with an encrypted PIN vault (AES-256-GCM).
+- Uses `CONSOLE_PIN_KEY`; falls back to `JWT_SECRET` with a startup warning, and decryption tries every configured key so keys can be rotated safely.
 
 ---
 
@@ -30,144 +39,141 @@ Safe Blog is a 100% incognito messaging application cloaked as a premium, minima
 
 ```
 blog app/
-├── api/
-│   └── index.js              # Express app & Vercel serverless entry point
-├── config/
-│   └── db.js                 # Cached MongoDB Mongoose connection for Vercel
-├── controllers/
-│   ├── authController.js     # Dual-PIN Gatekeeper, Google OAuth & registration
-│   ├── blogController.js     # Decoy Blog logic (Today, Explore, Editor, Calendar, Profile)
-│   └── chatController.js     # Secret Telegram-style chat logic (Conversations, SSE, Messages)
-├── middleware/
-│   └── auth.js               # JWT verification & Gatekeeper mode isolation middleware
-├── models/
-│   ├── User.js               # Users schema (Dual PINs: blogPinHash & safePinHash)
-│   ├── DecoyBlog.js          # Decoy journal entries, prompts, moods, and stories
-│   ├── PrivateChat.js        # Telegram-style chats, participants, folders, unread counts
-│   ├── Message.js            # Messages, read receipts, reactions, reply quotes
-│   └── index.js              # Unified exports & aliases
-├── routes/
-│   ├── authRoutes.js         # Authentication & Dual-PIN routes
-│   ├── blogRoutes.js         # Decoy Blog routes
-│   └── chatRoutes.js         # Private Chat routes (Enforces SECRET mode)
-├── services/
-│   └── sseService.js         # In-memory SSE client hub, heartbeats, and event broadcast
-├── test/
-│   └── backend_test.js       # Comprehensive Phase 2 test suite
-│
-├── mobile/                   # Phase 3 Flutter Frontend
-│   ├── lib/
-│   │   ├── config/
-│   │   │   ├── api_config.dart       # Network & server endpoints
-│   │   │   └── app_theme.dart        # Decoy & Telegram themes (Light & Dark)
-│   │   ├── models/
-│   │   │   ├── user_model.dart       # User profile model
-│   │   │   ├── blog_model.dart       # Decoy blog & story model
-│   │   │   ├── chat_model.dart       # Telegram chat list model
-│   │   │   └── message_model.dart    # Telegram chat message model
-│   │   ├── services/
-│   │   │   ├── api_service.dart      # HTTP API Client
-│   │   │   ├── sse_service.dart      # Real-time SSE streaming client
-│   │   │   └── storage_service.dart  # Secure token & PIN storage
-│   │   ├── providers/
-│   │   │   ├── auth_provider.dart    # Riverpod Dual-PIN gatekeeper state
-│   │   │   ├── blog_provider.dart    # Riverpod Decoy blog state
-│   │   │   ├── chat_provider.dart    # Riverpod Telegram chat state & SSE events
-│   │   │   └── theme_provider.dart   # Riverpod Dark/Light theme state
-│   │   ├── screens/
-│   │   │   ├── lock_screen.dart      # Universal Dual-PIN Gatekeeper PIN pad
-│   │   │   ├── sync_animation_screen.dart # Disguised sync screen (real chat/status fetch)
-│   │   │   ├── decoy/
-│   │   │   │   ├── decoy_main_screen.dart # Decoy Scaffold with bottom nav & FAB
-│   │   │   │   ├── today_tab.dart         # Screenshots 1 & 5
-│   │   │   │   ├── explore_tab.dart       # Screenshots 2 & 6
-│   │   │   │   ├── editor_screen.dart     # Screenshots 3 & 7
-│   │   │   │   ├── calendar_tab.dart      # Screenshots 3 & 8
-│   │   │   │   └── profile_tab.dart       # Screenshots 4 & 9
-│   │   │   └── secret/
-│   │   │       ├── chat_home_screen.dart         # Screenshots 11 & 13
-│   │   │       ├── chat_conversation_screen.dart # Screenshots 12 & 14
-│   │   │       └── user_search_screen.dart       # User discovery screen
-│   │   └── main.dart                 # App Entry & Gatekeeper Router
-│   ├── test/
-│   │   └── widget_test.dart          # Flutter smoke & gatekeeper tests
-│   └── pubspec.yaml
-│
-├── package.json              # Backend scripts & dependencies
-├── vercel.json               # Vercel deployment & URL rewrites configuration
-└── safeblog.prd              # Product Requirements Document
+├── api/                      # Express app, Hono app, Workers/DO adapter, SSE handler
+├── config/                   # DB connection, CORS allowlist, seed scripts
+├── controllers/              # auth, blog (journal), chat and report handlers
+├── middleware/               # JWT auth, rate limiting, body-size limits
+├── models/                   # Mongoose schemas (User, DecoyBlog, PrivateChat, Message, Status, ...)
+├── routes/                   # authRoutes, blogRoutes, chatRoutes, reportRoutes
+├── services/                 # SSE hub, fan-out, FCM, media, calls, bot/AI, privacy, pin vault, ...
+├── scripts/                  # syntax-check.js (lint), run-unit-tests.js
+├── test/                     # Node test suites (unit + integration)
+├── console/                  # Astro admin console (own package.json)
+├── mobile/                   # Flutter app (git-ignored in this repo)
+├── .github/workflows/ci.yml  # GitHub Actions CI (backend, mobile, console)
+├── wrangler.toml             # Cloudflare Worker + Durable Object + cron config
+├── vercel.json               # Vercel deployment config
+└── .env.example              # Environment variable template
 ```
 
 ---
 
-## Core Stealth Mechanics & UI Verification
+## Features
 
-### 1. Dual-PIN Lock Screen (The Gatekeeper)
-- Entering **Blog PIN** (e.g. `1234`) routes directly to the Decoy Safe Blog.
-- Entering **Safe PIN** (e.g. `9999`) shows the **"Syncing Entries" screen** while conversations, messages and statuses are actually fetched (minimum 1.5s disguise), then smoothly opens the Private Chat.
-- Entering an incorrect PIN shakes the digits with an error.
+### Journal
+- Today prompt, Explore feed with mood filters, editor with drafts, calendar and profile tabs
+- Public stories with comments, follows and follow notifications
+- Public share links at `/u/<username>` (set `PUBLIC_BLOG_URL` to force a canonical domain)
+- Full journal export: `GET /api/blogs/export` (JSON download); the mobile app copies the same export to the clipboard from the profile tab
 
-### 2. Panic Switch (Quick Escape)
-- Double-tapping the top App Bar anywhere inside the secret chat instantly terminates the secret session and flips the interface back to the Decoy Safe Blog in `0ms`.
-
-### 3. Decoy Safe Blog (Screenshots 1–10)
-- **Today Tab:** Daily prompt card, *"Share Publicly"* vs *"Just Me"*, streak dots (`M T W T F S S`), habit reminder.
-- **Explore Tab:** Community stories, mood filters (`All`, `Happy`, `Funny`, `Motivated`, `Reflective`, `Calm`, `Grateful`, `Anxious`, `Sad`), tabs (`For You`, `Following`).
-- **Editor:** Character counter (`0 / 30,000`), mood selector chips, *"Save Draft"* and *"Save Entry"* buttons.
-- **Calendar Tab:** Month grid, month review statistics (day streak, days active, entries), daily entry logs.
-- **Profile Tab:** Initials avatar (`KC`), handle, bio, follower counters, share link, and sub-tabs (`Posts`, `Saved`, `Drafts`). The share link points at the deployment that served the request (`/u/<username>`) and opens a real public profile page; set `PUBLIC_BLOG_URL` to force a canonical domain.
-
-### 4. Secret Private Chat (Screenshots 11–14)
-- **Chat Home:** Telegram cerulean blue app bar, archived chats item, circular avatars, mute icons, snippet previews, read ticks, and unread badges.
-- **Conversation Screen:** Real-time messages with SSE, reply quote boxes, heart emoji reactions (`❤️`), read receipt double ticks (green ticks for light, blue ticks for dark).
-- **User Discovery:** Search users by exact username or email.
-
-### 5. Telegram-Style Profile Customization
-Two levels of customization, both wired end-to-end (Express + Cloudflare Worker + Flutter):
-
-**A. Own profile (global — everyone you chat with sees it):**
-- Drawer (chat home) → **Edit Profile**: profile photo (gallery/camera, compressed to a square base64 JPEG), **username (@handle)**, display name, bio, profile color (8 Telegram gradient palettes), emoji status (24 presets), and a **Change PINs** entry.
-- `PUT /api/auth/profile` — updates `username` (unique, 3-30 chars, letters/numbers/underscores; 409 if taken), `displayName`, `bio`, `avatarUrl`, `profileColor`, `emojiStatus`.
-- `PUT /api/auth/pins` — change the dual PINs: verifies the current Safe PIN, accepts new Blog/Safe PINs (each optional, exactly 4 digits), and rejects identical blog+safe pairs that would break stealth routing.
-- Applies everywhere: chat list rows, conversation app bars, user search results, in-app notification banners. The username is also a lock-screen login identifier (stored session is refreshed on save, so the PIN pad prefills the new handle).
-
-**B. Local contact customization (viewer-only — the contact's real profile is never modified):**
-- Conversation app bar (tap the contact) or long-press a chat → **Customize Contact**: custom name, emoji status and avatar color for that chat, plus **Reset**.
-- `PUT /api/chat/conversations/:chatId/contact-profile` (with `{ reset: true }` to clear) stores per-viewer overrides in `PrivateChat.contactOverrides`; `GET /api/chat/conversations` returns the effective contact view (custom name/initials/emoji/color) per viewer, alongside the contact's real profile fields (`realDisplayName`, `realEmojiStatus`, `realProfileColor`).
-
-Smoke test (both levels + non-participant rejection):
-```bash
-npm run test:profile
-```
+### Private Chat
+- Conversations, groups, real-time SSE stream, replies, file/GIF messages, reactions, edit, delete/clear, forward, mute, archive, pin
+- 24-hour status updates with viewers and reactions
+- WebRTC voice/video calls with TURN relay support and call history in chat
+- Scheduled messages and CRON delivery
+- Thor Bot assistant chat plus AI smart replies, summaries, translate and caption (NVIDIA NIM)
+- Privacy audiences (phone, birthday, music, gifts, calls, forwarded messages), ghost mode, device sessions with new-login alerts, panic wipe on wrong PINs, self-destruct timer
+- Account deletion (`DELETE /api/auth/account`), abuse reports (`POST /api/reports`) and public legal pages (`/privacy`, `/terms`, `/account-deletion`)
 
 ---
 
-## Running the Project
+## Security & Abuse Protections
 
-### Seeding Dummy Blogs (Explore Feed)
-Populates the Explore feed with exactly **10** dummy public stories across every mood — funny, business, life-meaningful, motivation, healing, happy, calm, grateful & reflective — written by 4 dummy authors. Re-running resets the feed to those 10 (older seeded dummy posts are removed):
+- **Rate limits** (`middleware/rateLimit.js`): per-IP global limit (600 req/min) plus stricter rules for auth, PIN verification, recovery, search, AI, reports and SSE. Returns `429` with `Retry-After` and `code: "RATE_LIMITED"`.
+- **Body-size caps** (`middleware/bodyLimit.js`): default JSON limit 1 MB; only specific routes (messages, status, profile, jobs, broadcast, groups) allow up to 100 MB. Oversized requests get `413` / `PAYLOAD_TOO_LARGE`.
+- **CORS allowlist** (`config/cors.js`): set `CORS_ORIGINS` to a comma-separated list of allowed browser origins in production.
+- **SSE auth:** the token is accepted only in the `Authorization: Bearer` header, never in the URL query string.
+- **PIN vault:** dedicated `CONSOLE_PIN_KEY` recommended on every deploy; existing vault entries stay readable while rotating keys.
+- **Transport & storage:** HTTPS only; messages are stored on the server so search, sync, moderation and multi-device delivery work across app installs.
+
+---
+
+## Environment Variables
+
+Copy `.env.example` to `.env` and fill in values. Important keys:
+
+| Variable | Purpose |
+| --- | --- |
+| `MONGODB_URI` | MongoDB connection string |
+| `JWT_SECRET` | Long random JWT signing secret (required when deployed) |
+| `GOOGLE_CLIENT_ID` | Optional Google Sign-In client ID |
+| `PUBLIC_BLOG_URL` | Canonical public URL for profile share links |
+| `CORS_ORIGINS` | Comma-separated browser origins allowed by CORS (empty = any) |
+| `CONSOLE_PIN_KEY` | Dedicated key for the console PIN vault (recommended) |
+| `CONSOLE_ADMIN_PASSWORD` | Console login passcode |
+| `BACKEND_NODES` | Comma-separated list of all deployed worker URLs for cross-node fan-out |
+| `FANOUT_SECRET` | Optional shared secret for `/api/internal/fanout-message` (defaults to `JWT_SECRET`) |
+| `CRON_SECRET` | Shared secret for `/api/jobs/run-due` |
+| `NVIDIA_API_KEY`, `NVIDIA_NIM_BASE_URL`, `NVIDIA_NIM_MODEL` | Thor Bot / AI features |
+| `CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN` or `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` | TURN relay for calls |
+| `APP_LATEST_VERSION`, `APP_DOWNLOAD_URL`, `APP_UPDATE_NOTES` | In-app update check |
+
+Never commit `.env`, `.dev.vars`, `.env.local`, `vercel-env-*.txt`, or Firebase service-account files.
+
+---
+
+## Running Locally
+
 ```bash
-npm run seed        # base seed (default demo user only)
-npm run seed:blogs  # exactly 10 dummy stories across all moods
+npm install
+cp .env.example .env        # then fill in MONGODB_URI and JWT_SECRET
+npm run dev                 # Express API (default port 5000)
+npm run cf:dev              # Cloudflare Worker via wrangler (uses .dev.vars)
 ```
 
-### Ghost Notifications
-Every incoming message triggers a **fresh, unique** disguised blog notification. The stealth engine pool (`services/fcmService.js`) holds 52 blog-style prompts spanning all moods, and each send picks a random prompt that is never the same as the immediately previous one.
+Seed data:
 
-### Running Backend Tests
 ```bash
-npm test
+npm run seed                # demo user
+npm run seed:blogs          # 10 dummy public stories across all moods
 ```
 
-### Running Flutter Analysis & Tests
+Mobile app:
+
 ```bash
 cd mobile
+flutter pub get
+flutter run
+```
+
+Astro console:
+
+```bash
+npm run console:dev         # npm --prefix console run dev
+npm run console:build       # npm --prefix console run build
+```
+
+---
+
+## Verification & CI
+
+```bash
+npm run lint                # node --check across backend JS files
+npm run test:unit           # unit tests that mock Mongoose (no DB needed)
+npm test                    # full backend integration suite (needs MongoDB)
+```
+
+Flutter checks (run in `mobile/`):
+
+```bash
 flutter analyze
 flutter test
 ```
 
-### Running Flutter App
-```bash
-cd mobile
-flutter run
-```
+GitHub Actions workflow `.github/workflows/ci.yml` runs:
+- **backend:** MongoDB service, `npm ci`, `npm run lint`, `npm run test:unit`, `npm test`
+- **mobile:** `flutter analyze` and `flutter test` (only if `mobile/` is present in the checkout)
+- **console:** `npm ci` and `npm run build` (only if `console/` is present)
+
+---
+
+## Deployment
+
+### Express / Vercel
+1. Set the environment variables in the Vercel project (`CORS_ORIGINS`, `CONSOLE_PIN_KEY`, etc.).
+2. Deploy — `vercel.json` routes all requests to `api/index.js` and registers the `/api/jobs/run-due` cron.
+
+### Cloudflare Worker
+1. Set secrets with `npx wrangler secret put <NAME>` (see comments in `wrangler.toml`).
+2. **Bump `DO_INSTANCE_NAME` in `api/worker.js`** whenever routes change so a fresh Durable Object instance runs the new code.
+3. Run `npm run cf:deploy` for every backend node, then `npm run cf:tail` to verify.

@@ -53,7 +53,11 @@ function resolveJwtSecret() {
 const JWT_SECRET = resolveJwtSecret();
 
 /**
- * Verifies JWT token from Authorization header or query parameter (for SSE EventSource)
+ * Verifies JWT token from the Authorization: Bearer header.
+ *
+ * Query-string tokens (?token=) are deliberately NOT accepted: URLs end up in
+ * proxy logs, browser history and crash reports, which would leak the session
+ * JWT. SSE clients must send the header (the mobile app already does).
  */
 function authenticateToken(req, res, next) {
   let token = null;
@@ -61,9 +65,6 @@ function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.split(' ')[1];
-  } else if (req.query && req.query.token) {
-    // Allows EventSource SSE connection which cannot set custom Authorization headers
-    token = req.query.token;
   }
 
   if (!token) {

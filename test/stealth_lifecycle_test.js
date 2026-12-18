@@ -57,6 +57,8 @@ const { JWT_SECRET } = require('../middleware/auth');
             select: async () => fakeUser,
           };
         },
+        // clearPanicWipe() resets panicWipeUntil after a successful PIN verify.
+        updateOne: async () => ({ acknowledged: true, modifiedCount: 0 }),
       },
       PrivateChat: {
         find() {

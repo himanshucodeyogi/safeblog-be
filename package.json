@@ -1,14 +1,16 @@
 {
     "name":  "safeblog-backend",
     "version":  "1.0.0",
-    "description":  "Safe Blog Backend - Dual-interface stealth blogging and private chat backend on Vercel and MongoDB",
+    "description":  "Safe Blog Backend - Dual-PIN journaling and private chat backend on Vercel and MongoDB",
     "main":  "api/index.js",
     "scripts":  {
                     "start":  "node api/index.js",
                     "dev":  "node --watch api/index.js",
+                    "lint":  "node scripts/syntax-check.js",
                     "seed":  "node config/seed.js",
-"seed:blogs":  "node config/seedDummyBlogs.js",
+                    "seed:blogs":  "node config/seedDummyBlogs.js",
                     "test":  "node test/backend_test.js",
+                    "test:unit":  "node scripts/run-unit-tests.js",
                     "test:profile":  "node test/profile_customization_test.js",
                     "test:privacy":  "node test/privacy_enforcement_test.js",
                     "test:privacy:features":  "node test/privacy_features_test.js",
@@ -24,7 +26,8 @@
                 },
     "keywords":  [
                      "safe-blog",
-                     "stealth-chat",
+                     "journal",
+                     "private-chat",
                      "express",
                      "mongodb",
                      "mongoose",

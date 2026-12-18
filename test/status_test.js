@@ -114,7 +114,8 @@ async function runTests() {
     if (
       image.status !== 200 ||
       image.data.status?.type !== 'image' ||
-      image.data.status?.mediaUrl !== imagePayload
+      // Data-URL uploads are ingested into GridFS and returned as a /api/media URL.
+      !String(image.data.status?.mediaUrl || '').includes('/api/media/')
     ) {
       throw new Error(`image status failed: ${JSON.stringify(image.data)}`);
     }

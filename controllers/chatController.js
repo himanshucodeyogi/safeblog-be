@@ -22,6 +22,7 @@ const accountActivity = require('../services/accountActivity');
 const groupService = require('../services/groupService');
 const privacyService = require('../services/privacyService');
 const callService = require('../services/callService');
+const { resolveCorsOrigin } = require('../config/cors');
 
 // Telegram-style profile palette (must stay in sync with the Flutter app).
 const PROFILE_COLOR_KEYS = [
@@ -1806,13 +1807,15 @@ exports.streamChatSSE = async (req, res) => {
   const connId = presenceService.generateConnId();
 
   // Set SSE Headers
-  res.writeHead(200, {
+  const sseHeaders = {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
-    'Access-Control-Allow-Origin': '*',
-  });
+  };
+  const corsOrigin = resolveCorsOrigin(req.headers && req.headers.origin);
+  if (corsOrigin) sseHeaders['Access-Control-Allow-Origin'] = corsOrigin;
+  res.writeHead(200, sseHeaders);
 
   // Register client in in-memory SSE service (for same-instance instant delivery)
   const removeClient = sseService.addClient(userId, res, chatId);

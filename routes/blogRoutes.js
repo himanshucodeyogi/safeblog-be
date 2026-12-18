@@ -22,6 +22,9 @@ router.patch(
   blogController.markNotificationsRead
 );
 
+// Full JSON export of the authenticated user's journal (before /:id).
+router.get('/export', authenticateToken, blogController.exportBlogs);
+
 // Comments (read is public for public stories, writes require auth)
 router.get('/:id/comments', optionalAuth, blogController.getComments);
 
