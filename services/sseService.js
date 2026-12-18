@@ -190,6 +190,7 @@ class SSEService extends EventEmitter {
       lastSeen: source.lastSeen || null,
       onlineUntil: source.onlineUntil || null,
       onlineTtlMs: source.onlineTtlMs || 0,
+      lastSeenHidden: !!source.lastSeenHidden,
       timestamp: source.timestamp || new Date().toISOString(),
     });
 
@@ -206,6 +207,7 @@ class SSEService extends EventEmitter {
                 lastSeen: null,
                 onlineUntil: null,
                 onlineTtlMs: 0,
+                lastSeenHidden: true,
               })
             : clean(base);
         const clientSet = this.clients.get(pidStr);

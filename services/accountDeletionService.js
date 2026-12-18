@@ -13,8 +13,12 @@ const {
   CallSignal,
   StatusView,
   StatusInteraction,
+  PrivateChat,
+  Message,
+  Status,
 } = require('../models');
 const panicWipeService = require('./panicWipeService');
+const mediaService = require('./mediaService');
 
 const MONTH_CHOICES = [1, 3, 6, 12, 18, 24];
 
@@ -26,6 +30,37 @@ function cutoffFor(months, now) {
 
 /** Permanently remove one account and everything it owns. */
 async function deleteAccount(userId) {
+  // Remove stored GridFS media (images, files, videos, status media) before
+  // the message/status documents that reference them are wiped.
+  try {
+    const chatIds = (
+      await PrivateChat.find({ participants: userId }).select('_id').lean()
+    ).map((c) => c._id);
+    const mediaIds = [];
+    if (chatIds.length) {
+      const msgs = await Message.find({
+        chatId: { $in: chatIds },
+        $or: [
+          { imageMediaId: { $ne: null } },
+          { fileMediaId: { $ne: null } },
+          { videoMediaId: { $ne: null } },
+        ],
+      })
+        .select('imageMediaId fileMediaId videoMediaId')
+        .lean();
+      for (const m of msgs) {
+        mediaIds.push(m.imageMediaId, m.fileMediaId, m.videoMediaId);
+      }
+    }
+    const statuses = await Status.find({ user: userId, mediaId: { $ne: null } })
+      .select('mediaId')
+      .lean();
+    for (const s of statuses) mediaIds.push(s.mediaId);
+    if (mediaIds.length) await mediaService.removeMany(mediaIds);
+  } catch (err) {
+    console.error('[AccountDeletion] media cleanup failed for', String(userId), err.message);
+  }
+
   await panicWipeService.wipeAccount(userId, { keepAccount: false });
 
   const bots = await User.find({ isBot: true, botOwner: userId })

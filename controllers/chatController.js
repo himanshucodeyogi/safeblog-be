@@ -209,15 +209,25 @@ exports.searchUsers = async (req, res) => {
       .select(
         '_id username displayName avatarUrl profileColor emojiStatus phoneNumber birthday savedMusic gifts privacy'
       )
-      .limit(20);
+      .limit(50);
 
     // Hide a profile photo from people the owner restricted, and never leak
-    // the raw privacy document to clients.
+    // the raw privacy document to clients. Also hide accounts whose "Who can
+    // send me messages" audience does not allow this viewer (e.g. Nobody,
+    // blocked, never-share) so they never show up in search results.
     const contactIds = await privacyService.contactIdsFor(
       currentUserId,
       users.map((u) => u._id)
     );
-    const serialized = users.map((u) => {
+    const discoverable = users
+      .filter((u) => {
+        const isContact = contactIds.has(u._id.toString());
+        return privacyService.canMessage(u.privacy, currentUserId, {
+          isContact,
+        });
+      })
+      .slice(0, 20);
+    const serialized = discoverable.map((u) => {
       const obj = typeof u.toObject === 'function' ? u.toObject() : { ...u };
       const isContact = contactIds.has(u._id.toString());
       privacyService.redactContactView(obj, u.privacy, currentUserId, {
@@ -370,6 +380,34 @@ function formatConversationForUser(chat, userId) {
   };
 }
 
+/**
+ * An empty 1:1 conversation (never had a message) that the viewer's own
+ * "Who can send me messages" audience no longer allows the other person to
+ * message them in. Such ghost chats used to appear in the chat list when
+ * someone opened a conversation and then hit the MESSAGES_BLOCKED wall.
+ */
+function isHiddenEmptyChatForViewer(chat, userId) {
+  if (!chat || chat.isGroup || chat.isBotChat) return false;
+  // `lastMessageAt` defaults to creation time, so "never had a message" is
+  // identified by the absent last-message reference/preview instead.
+  if (
+    chat.lastMessage ||
+    (typeof chat.lastMessagePreview === 'string' &&
+      chat.lastMessagePreview.trim().length > 0)
+  ) {
+    return false;
+  }
+  if (!Array.isArray(chat.participants)) return false;
+  const uid = userId.toString();
+  const me = chat.participants.find((p) => p && refId(p) === uid);
+  const other = chat.participants.find((p) => p && refId(p) !== uid);
+  if (!me || !other) return false;
+  if (me.isBot || other.isBot) return false;
+  return !privacyService.canMessage(me.privacy, refId(other), {
+    isContact: true,
+  });
+}
+
 function getConfiguredBackendNodes() {
   const raw = process.env.BACKEND_NODES || '';
   if (!raw.trim()) return [];
@@ -441,8 +479,11 @@ exports.getConversations = async (req, res) => {
       return new Date(b.lastMessageAt) - new Date(a.lastMessageAt);
     });
 
-    // Format chat list for Telegram-style UI
-    const formattedChats = chats.map((chat) => formatConversationForUser(chat, userId));
+    // Format chat list for Telegram-style UI (skipping empty ghost chats that
+    // the viewer's messaging privacy now blocks).
+    const formattedChats = chats
+      .filter((chat) => !isHiddenEmptyChatForViewer(chat, userId))
+      .map((chat) => formatConversationForUser(chat, userId));
 
     res.status(200).json({
       success: true,
@@ -506,8 +547,13 @@ exports.syncDelta = async (req, res) => {
       return new Date(b.lastMessageAt) - new Date(a.lastMessageAt);
     });
 
-    const chatIds = chats.map((c) => c._id);
-    const formattedChats = chats.map((chat) => formatConversationForUser(chat, userId));
+    const visibleChats = chats.filter(
+      (chat) => !isHiddenEmptyChatForViewer(chat, userId)
+    );
+    const chatIds = visibleChats.map((c) => c._id);
+    const formattedChats = visibleChats.map((chat) =>
+      formatConversationForUser(chat, userId)
+    );
     const archivedCount = formattedChats.filter((c) => c.isArchived).length;
 
     let messages = [];
@@ -731,6 +777,24 @@ exports.getOrCreateConversation = async (req, res) => {
       isGroup: { $ne: true },
     }).populate('participants', USER_PUBLIC_FIELDS);
 
+    // Respect the recipient's "Who can send me messages" audience before
+    // creating a brand-new conversation. Existing conversations stay open so
+    // history remains readable; sendMessage enforces the audience per message.
+    if (!chat && recipient.isBot !== true) {
+      const allowed = privacyService.canMessage(
+        recipient.privacy,
+        currentUserId,
+        { isContact: false }
+      );
+      if (!allowed) {
+        return res.status(403).json({
+          success: false,
+          error: 'This person does not accept messages from you.',
+          code: 'MESSAGES_BLOCKED',
+        });
+      }
+    }
+
     if (!chat) {
       const me = await User.findById(currentUserId).select(
         'defaultSelfDestructSeconds'
@@ -750,7 +814,14 @@ exports.getOrCreateConversation = async (req, res) => {
       await chat.save();
     }
 
-    res.status(200).json({ success: true, conversation: chat });
+    // Never return the raw populated participant docs (they carry privacy and
+    // presence fields); serialize with the same redaction as the chat list.
+    const chatObj = typeof chat.toObject === 'function' ? chat.toObject() : chat;
+    const formatted = formatConversationForUser(chatObj, currentUserId);
+    res.status(200).json({
+      success: true,
+      conversation: { ...formatted, _id: chat._id },
+    });
   } catch (error) {
     console.error('[ChatController.getOrCreateConversation] Error:', error);
     res.status(500).json({ error: error.message });
@@ -1920,6 +1991,7 @@ exports.streamChatSSE = async (req, res) => {
       lastSeen: hidden ? null : event.lastSeen || null,
       onlineUntil: hidden ? null : event.onlineUntil || null,
       onlineTtlMs: hidden ? 0 : event.onlineTtlMs || 0,
+      lastSeenHidden: hidden,
       timestamp: event.timestamp || new Date().toISOString(),
     });
   };

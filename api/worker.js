@@ -80,7 +80,13 @@ export { SafeBlogDO };
 // v28 = the caller's own live stream also receives call-history entries.
 // v29 = block/mute/notification rules, two-step password, PIN recovery and
 //       account-settings routes (/api/auth/recover, /api/chat/two-step).
-const DO_INSTANCE_NAME = 'safeblog-app-v29';
+// v30 = Play Store compliance: in-app account deletion (DELETE /api/auth/account),
+//       abuse reporting (POST /api/reports) and public legal pages
+//       (/privacy, /account-deletion, /terms).
+// v31 = fresh instance after a v30 deploy that started before those routes were
+//       in the bundle (the pinned v30 instance kept serving the old Hono app).
+// v32 = legal pages contact email updated to himanshuapps.dev@gmail.com.
+const DO_INSTANCE_NAME = 'safeblog-app-v32';
 
 export default {
   async fetch(request, env) {

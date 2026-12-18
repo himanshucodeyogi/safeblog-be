@@ -183,7 +183,54 @@ async function runTests() {
   });
   assert(send.status === 403, `expected 403, got ${send.status}`);
   assert(send.data.code === 'MESSAGES_BLOCKED', 'wrong block code');
-  console.log('✓ Incoming message blocked (403 MESSAGES_BLOCKED)\n');
+
+  // "Nobody" also hides the profile from discovery and prevents a brand-new
+  // conversation from being created (which used to leave an empty ghost chat
+  // in the recipient's list).
+  search = await fetchJson(`/api/chat/users/search?q=${userA.username}`, {
+    headers: auth(tokenB),
+  });
+  assert(
+    !search.data.users.some((u) => String(u._id) === String(userA.id)),
+    'A leaked into search while messages=nobody'
+  );
+
+  const regC = await fetchJson('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: `priv_carol_${ts}@safeblog.test`,
+      username: `priv_carol_${ts}`,
+      displayName: 'Carol New',
+      blogPin: '1111',
+      safePin: '7777',
+    }),
+  });
+  assert(regC.status === 201, 'registration of C failed');
+  const loginC = await fetchJson('/api/auth/verify-pin', {
+    method: 'POST',
+    body: JSON.stringify({ identifier: regC.data.user.username, pin: '7777' }),
+  });
+  const tokenC = loginC.data.token;
+  const blockedConv = await fetchJson('/api/chat/conversations', {
+    method: 'POST',
+    headers: auth(tokenC),
+    body: JSON.stringify({ recipientId: userA.id }),
+  });
+  assert(
+    blockedConv.status === 403 && blockedConv.data.code === 'MESSAGES_BLOCKED',
+    `new conversation should be blocked, got ${blockedConv.status}`
+  );
+
+  // The empty chat B opened before the block must not appear as a ghost row
+  // in A's list.
+  const listA = await fetchJson('/api/chat/conversations', {
+    headers: auth(tokenA),
+  });
+  assert(
+    !(listA.data.conversations || []).some((c) => String(c.id) === String(chatId)),
+    'empty ghost chat leaked into the recipient list'
+  );
+  console.log('✓ Discovery hidden, new chats blocked, ghost chat hidden\n');
 
   // ------------------------------------------------- always-share overrides
   console.log('[Test 5] Always-share exception overrides Nobody…');
