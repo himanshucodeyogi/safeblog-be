@@ -19,23 +19,51 @@ function isDeployedRuntime() {
   );
 }
 
-function getVaultKey() {
-  // Dedicated key first. CONSOLE_PIN_KEY is the intended setting; JWT_SECRET is
-  // kept as a fallback so PINs encrypted before it was configured stay
-  // readable (changing the key makes old vault entries undecryptable).
+/**
+ * Candidate secrets in priority order:
+ *   1. CONSOLE_PIN_KEY — the dedicated vault key (intended setting).
+ *   2. JWT_SECRET — legacy fallback so PINs encrypted before CONSOLE_PIN_KEY
+ *      was configured stay readable during rotation.
+ *   3. Public dev fallback — local development only, never in a deployed runtime.
+ */
+function getCandidateSecrets() {
+  const secrets = [];
   const dedicated = (process.env.CONSOLE_PIN_KEY || '').trim();
-  const secret =
-    dedicated ||
-    (process.env.JWT_SECRET || '').trim() ||
-    (isDeployedRuntime() ? null : DEV_FALLBACK_SECRET);
+  if (dedicated) secrets.push(dedicated);
+  const jwt = (process.env.JWT_SECRET || '').trim();
+  if (jwt && !secrets.includes(jwt)) secrets.push(jwt);
+  if (!isDeployedRuntime() && !secrets.includes(DEV_FALLBACK_SECRET)) {
+    secrets.push(DEV_FALLBACK_SECRET);
+  }
+  return secrets;
+}
 
-  if (!secret) {
+function deriveKey(secret) {
+  return crypto.createHash('sha256').update(secret, 'utf8').digest();
+}
+
+let warnedAboutFallback = false;
+
+function getVaultKey() {
+  const candidates = getCandidateSecrets();
+  if (candidates.length === 0) {
     throw new Error(
       '[pinVault] CONSOLE_PIN_KEY (or JWT_SECRET) must be set in a deployed runtime ' +
         '— refusing to store PINs under the public development fallback.'
     );
   }
-  return crypto.createHash('sha256').update(secret, 'utf8').digest();
+
+  const dedicated = (process.env.CONSOLE_PIN_KEY || '').trim();
+  if (!dedicated && isDeployedRuntime() && !warnedAboutFallback) {
+    warnedAboutFallback = true;
+    console.warn(
+      '[pinVault] CONSOLE_PIN_KEY is not set — PINs are stored encrypted under the ' +
+        'JWT_SECRET fallback. Configure a dedicated CONSOLE_PIN_KEY; existing PINs ' +
+        'remain decryptable while rotating.'
+    );
+  }
+
+  return deriveKey(candidates[0]);
 }
 
 function encryptPin(plainPin) {
@@ -57,19 +85,23 @@ function decryptPin(token) {
   const parts = token.split(':');
   if (parts.length !== 4 || parts[0] !== 'v1') return null;
 
-  try {
-    const key = getVaultKey();
-    const iv = Buffer.from(parts[1], 'base64url');
-    const tag = Buffer.from(parts[2], 'base64url');
-    const data = Buffer.from(parts[3], 'base64url');
+  const iv = Buffer.from(parts[1], 'base64url');
+  const tag = Buffer.from(parts[2], 'base64url');
+  const data = Buffer.from(parts[3], 'base64url');
 
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
-    return decrypted.toString('utf8');
-  } catch (_) {
-    return null;
+  // Try every configured key so entries encrypted with the JWT_SECRET fallback
+  // (or the dev key) still open after CONSOLE_PIN_KEY is introduced.
+  for (const secret of getCandidateSecrets()) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', deriveKey(secret), iv);
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+      return decrypted.toString('utf8');
+    } catch (_) {
+      // try next candidate
+    }
   }
+  return null;
 }
 
 module.exports = {

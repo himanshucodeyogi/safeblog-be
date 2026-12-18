@@ -300,8 +300,13 @@ async function runTests() {
   console.log('\n[Test 7] SSE Real-Time Stream Handshake...');
   await new Promise((resolve, reject) => {
     const sseReq = http.request(
-      `${baseUrl}/api/chat/stream?token=${secretTokenA}&chatId=${chatId}`,
-      { headers: { Accept: 'text/event-stream' } },
+      `${baseUrl}/api/chat/stream?chatId=${chatId}`,
+      {
+        headers: {
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${secretTokenA}`,
+        },
+      },
       (res) => {
         let buffer = '';
         res.on('data', (chunk) => {

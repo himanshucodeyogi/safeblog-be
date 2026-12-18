@@ -36,6 +36,9 @@ const {
   optionalAuth,
   requireMode,
 } = require('../middleware/auth');
+const { honoCorsOrigin } = require('../config/cors');
+const { evaluateRateLimit } = require('../middleware/rateLimit');
+const { INTERNAL_BODY_LIMIT_BYTES } = require('../middleware/bodyLimit');
 
 const app = new Hono();
 
@@ -43,7 +46,7 @@ const app = new Hono();
 app.use(
   '*',
   cors({
-    origin: '*',
+    origin: honoCorsOrigin,
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: [
       'Content-Type',
@@ -54,13 +57,35 @@ app.use(
   })
 );
 
+// Per-IP rate limiting (middleware/rateLimit.js), mounted before any route or
+// body parsing so abusive requests are rejected cheaply.
+app.use('*', async (c, next) => {
+  const result = evaluateRateLimit({
+    method: c.req.method,
+    path: c.req.path,
+    headers: c.req.raw.headers,
+  });
+  if (result.limited) {
+    return c.json(
+      {
+        error: result.rule.message,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: result.retryAfterSeconds,
+      },
+      429,
+      { 'Retry-After': String(result.retryAfterSeconds) }
+    );
+  }
+  await next();
+});
+
 // ---------------------------------------------------------------- root info
 app.get('/', (c) =>
   c.json({
     name: 'Safe Blog API',
     status: 'online',
     version: '2.0.0',
-    description: 'Stealth dual-interface journaling & private encrypted chat backend',
+    description: 'Dual-PIN journaling & private chat backend',
     timestamp: new Date().toISOString(),
   })
 );
@@ -161,7 +186,31 @@ app.post('/api/internal/fanout-message', async (c) => {
     return c.json({ error: 'Forbidden' }, 403);
   }
 
-  const body = await c.req.json().catch(() => null);
+  const declared = Number(c.req.header('content-length'));
+  if (Number.isFinite(declared) && declared > INTERNAL_BODY_LIMIT_BYTES) {
+    return c.json(
+      { error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' },
+      413
+    );
+  }
+  let rawBody = '';
+  try {
+    rawBody = await c.req.text();
+  } catch (_) {
+    rawBody = '';
+  }
+  if (new TextEncoder().encode(rawBody).length > INTERNAL_BODY_LIMIT_BYTES) {
+    return c.json(
+      { error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' },
+      413
+    );
+  }
+  let body = null;
+  try {
+    body = rawBody ? JSON.parse(rawBody) : null;
+  } catch (_) {
+    body = null;
+  }
   const message = body?.message;
   const participantIds = Array.isArray(body?.participantIds)
     ? body.participantIds
@@ -224,6 +273,8 @@ blogs.patch(
   middleware(authenticateToken),
   handler(blogController.markNotificationsRead)
 );
+// Journal export (must come before /:id so "export" is not treated as an id).
+blogs.get('/export', middleware(authenticateToken), handler(blogController.exportBlogs));
 blogs.get('/:id/comments', middleware(optionalAuth), handler(blogController.getComments));
 // Specific ID route must come after the specific path routes (Express order)
 blogs.get('/:id', middleware(optionalAuth), handler(blogController.getEntryById));
@@ -375,6 +426,15 @@ app.route('/api/reports', reports);
 app.notFound((c) => c.json({ error: 'Endpoint not found', path: c.req.path }, 404));
 
 app.onError((err, c) => {
+  if (
+    err &&
+    (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413)
+  ) {
+    return c.json(
+      { error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' },
+      413
+    );
+  }
   console.error('[SafeBlog Worker Error]', err);
   return c.json({ error: 'Internal Server Error', message: err.message }, 500);
 });

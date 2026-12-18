@@ -1727,3 +1727,59 @@ exports.buildPublicProfilePage = async (username, requestedBaseUrl) => {
     html: renderPublicProfilePage({ user, posts, baseUrl, totalStories }),
   };
 };
+
+/**
+ * Export the authenticated user's journal as a downloadable JSON document.
+ * GET /api/blogs/export
+ *
+ * Contains all of the user's own entries (drafts and private entries included —
+ * it is their data), newest-last so the file reads chronologically.
+ */
+exports.exportBlogs = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    const entries = await DecoyBlog.find({ userId })
+      .sort({ createdAt: 1 })
+      .lean();
+
+    const payload = {
+      format: 'safeblog-journal-export',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      count: entries.length,
+      entries: entries.map((e) => ({
+        id: e._id ? String(e._id) : undefined,
+        title: e.title || '',
+        content: e.content || '',
+        mood: e.mood || 'Reflective',
+        isPublic: Boolean(e.isPublic),
+        isDraft: Boolean(e.isDraft),
+        tags: Array.isArray(e.tags) ? e.tags : [],
+        dailyPrompt: e.dailyPrompt?.promptText
+          ? {
+              promptText: e.dailyPrompt.promptText,
+              isPromptResponse: Boolean(e.dailyPrompt.isPromptResponse),
+            }
+          : null,
+        createdAt: e.createdAt,
+        updatedAt: e.updatedAt,
+      })),
+    };
+
+    const date = new Date().toISOString().slice(0, 10);
+    res.set('Content-Type', 'application/json; charset=utf-8');
+    res.set(
+      'Content-Disposition',
+      `attachment; filename="safeblog-journal-export-${date}.json"`
+    );
+    res.set('Cache-Control', 'no-store');
+    res.status(200).send(JSON.stringify(payload, null, 2));
+  } catch (error) {
+    console.error('[BlogController.exportBlogs] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};

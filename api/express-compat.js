@@ -13,6 +13,8 @@
  * controllers and middleware run UNCHANGED on Workers.
  */
 
+const { resolveBodyLimit } = require('../middleware/bodyLimit');
+
 function buildReq(c) {
   const url = new URL(c.req.url);
 
@@ -22,9 +24,18 @@ function buildReq(c) {
     headers[key.toLowerCase()] = value;
   });
 
+  const forwardedFor = (headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip =
+    headers['cf-connecting-ip'] ||
+    forwardedFor ||
+    headers['x-real-ip'] ||
+    '';
+
   const req = {
     method: c.req.method,
     headers,
+    ip,
+    path: url.pathname,
     query: Object.fromEntries(url.searchParams),
     params: { ...c.req.param() },
     body: null,
@@ -52,16 +63,55 @@ function buildReq(c) {
   return req;
 }
 
+const bodyEncoder = new TextEncoder();
+
 async function readJsonBody(c, req) {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method)) {
     req.body = {};
     return;
   }
+
+  const limit = resolveBodyLimit(
+    c.req.method,
+    req.path || new URL(c.req.url).pathname
+  );
+  const declared = Number(c.req.header('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    req.bodyTooLarge = true;
+    req.body = {};
+    return;
+  }
+
+  let text = '';
   try {
-    req.body = await c.req.json();
+    text = await c.req.text();
+  } catch (_) {
+    req.body = {};
+    return;
+  }
+
+  if (bodyEncoder.encode(text).length > limit) {
+    req.bodyTooLarge = true;
+    req.body = {};
+    return;
+  }
+
+  if (!text) {
+    req.body = {};
+    return;
+  }
+  try {
+    req.body = JSON.parse(text);
   } catch (_) {
     req.body = {};
   }
+}
+
+function payloadTooLargeResponse(c) {
+  return c.json(
+    { error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' },
+    413
+  );
 }
 
 function buildRes(c, state) {
@@ -103,6 +153,12 @@ function buildRes(c, state) {
       }
       return res;
     },
+    setHeader(name, value) {
+      if (typeof name === 'string' && value !== undefined) {
+        headers[name] = value;
+      }
+      return res;
+    },
     header(name, value) {
       if (typeof name === 'string' && value !== undefined) {
         headers[name] = value;
@@ -125,6 +181,7 @@ function handler(expressHandler) {
     const state = { response: null, finished: false };
     const req = buildReq(c);
     await readJsonBody(c, req);
+    if (req.bodyTooLarge) return payloadTooLargeResponse(c);
     const res = buildRes(c, state);
 
     await expressHandler(req, res, () => {});
@@ -148,6 +205,7 @@ function middleware(expressMiddleware) {
     const state = { response: null, finished: false };
     const req = buildReq(c);
     await readJsonBody(c, req);
+    if (req.bodyTooLarge) return payloadTooLargeResponse(c);
     const res = buildRes(c, state);
 
     let nextCalled = false;

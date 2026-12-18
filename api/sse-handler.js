@@ -1,7 +1,7 @@
 /**
  * SSE stream endpoint for the Cloudflare Workers runtime.
  *
- * GET /api/chat/stream?chatId=...&since=...&token=...
+ * GET /api/chat/stream?chatId=...&since=...   (Authorization: Bearer <jwt>)
  *
  * Why this file exists separately from the Express version:
  * Workers has no Node http server and no cross-instance shared memory, so
@@ -24,6 +24,8 @@ const { JWT_SECRET } = require('../middleware/auth');
 const sseService = require('../services/sseService');
 const presenceService = require('../services/presenceService');
 const callService = require('../services/callService');
+const { resolveCorsOrigin } = require('../config/cors');
+const { evaluateRateLimit } = require('../middleware/rateLimit');
 
 const encoder = new TextEncoder();
 
@@ -45,31 +47,48 @@ function withTimeout(promise, ms, fallback = null) {
   ]);
 }
 
-function jsonError(error, code, status) {
-  return new Response(JSON.stringify({ error, code }), {
-    status,
-    headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-  });
+function corsHeadersFor(request) {
+  const origin = resolveCorsOrigin(request.headers.get('origin'));
+  return origin ? { 'Access-Control-Allow-Origin': origin } : {};
+}
+
+function jsonError(error, code, status, request, extraHeaders = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(request ? corsHeadersFor(request) : {}),
+    ...extraHeaders,
+  };
+  return new Response(JSON.stringify({ error, code }), { status, headers });
 }
 
 async function handleChatStream(request, ctx = null) {
   const url = new URL(request.url);
 
-  // --- auth (Bearer header or ?token= — EventSource cannot set headers) ---
+  // --- rate limit (per IP / route, same rules as the Express middleware) ---
+  const rate = evaluateRateLimit({
+    method: request.method,
+    path: url.pathname,
+    headers: request.headers,
+  });
+  if (rate.limited) {
+    return jsonError(rate.rule.message, 'RATE_LIMITED', 429, request, {
+      'Retry-After': String(rate.retryAfterSeconds),
+    });
+  }
+
+  // --- auth (Authorization: Bearer header only — query tokens end up in logs) ---
   let token = null;
   const authHeader = request.headers.get('authorization');
   if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
     token = authHeader.slice(7);
-  } else if (url.searchParams.get('token')) {
-    token = url.searchParams.get('token');
   }
-  if (!token) return jsonError('Authentication required', 'AUTH_TOKEN_MISSING', 401);
+  if (!token) return jsonError('Authentication required', 'AUTH_TOKEN_MISSING', 401, request);
 
   let user;
   try {
     user = jwt.verify(token, JWT_SECRET);
   } catch (_) {
-    return jsonError('Invalid or expired authentication token', 'AUTH_TOKEN_INVALID', 401);
+    return jsonError('Invalid or expired authentication token', 'AUTH_TOKEN_INVALID', 401, request);
   }
 
   const userId = user.userId;
@@ -82,7 +101,7 @@ async function handleChatStream(request, ctx = null) {
   try {
     await ensureDatabase();
   } catch (err) {
-    return jsonError('Database connection failed: ' + err.message, 'DB_UNAVAILABLE', 503);
+    return jsonError('Database connection failed: ' + err.message, 'DB_UNAVAILABLE', 503, request);
   }
 
   let lastCheckedTime = since ? new Date(since) : new Date();
@@ -647,7 +666,7 @@ async function handleChatStream(request, ctx = null) {
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': '*',
+      ...corsHeadersFor(request),
     },
   });
 }

@@ -12,24 +12,48 @@ const mediaController = require('../controllers/mediaController');
 const jobController = require('../controllers/jobController');
 const sseService = require('../services/sseService');
 const legalPages = require('../services/legalPages');
+const { expressCorsOrigin } = require('../config/cors');
+const { rateLimitMiddleware } = require('../middleware/rateLimit');
+const {
+  LARGE_BODY_LIMIT_BYTES,
+  resolveBodyLimit,
+} = require('../middleware/bodyLimit');
 
 const app = express();
 
 // Global Middleware
 app.use(
   cors({
-    origin: '*',
+    origin: expressCorsOrigin,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Requested-With'],
   })
 );
-// Generous body limits: file/video attachments still arrive as base64 data
-// URIs inline in the request, then the server offloads them to GridFS
-// (services/mediaService.js). 100 MB matches the Cloudflare Workers free-plan
-// request body cap. (Vercel serverless itself caps request bodies at 4.5 MB,
-// so the Cloudflare deployment is the one that can accept large files.)
-app.use(express.json({ limit: '100mb' }));
-app.use(express.urlencoded({ extended: true, limit: '100mb' }));
+
+// Per-IP rate limiting (in-memory, see middleware/rateLimit.js). Mounted
+// before body parsing so abusive requests are rejected cheaply.
+app.use(rateLimitMiddleware);
+
+// Body limits are per-route: most endpoints cap at 1 MB, and only the routes
+// that accept base64 media attachments (offloaded to GridFS — see
+// services/mediaService.js) get the large 100 MB cap, which matches the
+// Cloudflare Workers request limit. (Vercel serverless itself caps request
+// bodies at 4.5 MB, so the Cloudflare deployment is the one that can accept
+// large files.)
+const jsonDefault = express.json({ limit: '1mb' });
+const jsonLarge = express.json({ limit: '100mb' });
+const urlencodedDefault = express.urlencoded({ extended: true, limit: '1mb' });
+const urlencodedLarge = express.urlencoded({ extended: true, limit: '100mb' });
+app.use((req, res, next) => {
+  const limit = resolveBodyLimit(req.method, req.path);
+  const jsonParser = limit >= LARGE_BODY_LIMIT_BYTES ? jsonLarge : jsonDefault;
+  const urlencodedParser =
+    limit >= LARGE_BODY_LIMIT_BYTES ? urlencodedLarge : urlencodedDefault;
+  jsonParser(req, res, (err) => {
+    if (err) return next(err);
+    urlencodedParser(req, res, next);
+  });
+});
 
 // Middleware to ensure DB connection before handling requests
 app.use(async (req, res, next) => {
@@ -49,7 +73,7 @@ app.get('/', (req, res) => {
     name: 'Safe Blog API',
     status: 'online',
     version: '2.0.0',
-    description: 'Stealth dual-interface journaling & private encrypted chat backend',
+    description: 'Dual-PIN journaling & private chat backend',
     timestamp: new Date().toISOString(),
   });
 });
@@ -163,13 +187,35 @@ app.post('/api/internal/fanout-message', express.json({ limit: '1mb' }), (req, r
 
 // 404 Handler
 app.use((req, res) => {
-  // `req.path` (not originalUrl): the query string can carry the SSE token,
-  // and echoing it back puts the session JWT in proxy/response logs.
+  // `req.path` (not originalUrl): query strings can carry sensitive values
+  // and echoing them back puts them in proxy/response logs.
   res.status(404).json({ error: 'Endpoint not found', path: req.path });
 });
 
 // Global Error Handler
 app.use((err, req, res, next) => {
+  if (
+    err &&
+    (err.type === 'entity.too.large' ||
+      err.status === 413 ||
+      err.statusCode === 413)
+  ) {
+    return res.status(413).json({
+      error: 'Request body too large',
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+  }
+  if (
+    err &&
+    (err.type === 'entity.parse.failed' ||
+      (err instanceof SyntaxError &&
+        (err.status === 400 || err.statusCode === 400)))
+  ) {
+    return res.status(400).json({
+      error: 'Invalid JSON body',
+      code: 'INVALID_JSON',
+    });
+  }
   console.error('[SafeBlog Server Error]', err.stack);
   res.status(500).json({ error: 'Internal Server Error', message: err.message });
 });
